@@ -490,6 +490,13 @@ export function createBodyBudget(
     const cost = encoded ? unknownCost : (parsedLength ?? unknownCost);
     const pool = cost < MIB ? small : large;
 
+    // A body that could never fit is over the parser's limit too (http.ts sizes the
+    // budget at least that big), so the parser answers 413 from the header unread.
+    if (cost > pool.limit) {
+      next();
+      return;
+    }
+
     if (pool.inFlight + cost > pool.limit) {
       sendJsonRpcError(
         res,
