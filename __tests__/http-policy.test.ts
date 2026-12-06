@@ -954,6 +954,39 @@ describe('HTTP Policy & Security', () => {
       assert.strictEqual(res2.statusCode, 503);
     });
 
+    it('a body larger than the whole budget gets 413 from the parser, not a 503 retry loop', async () => {
+      const app = express();
+      app.post(
+        '/test',
+        createBodyBudget(4 * MIB, 2 * MIB),
+        express.json({ limit: `${String(2 * MIB)}b` }),
+        (_req, res) => {
+          res.json({ ok: true });
+        },
+      );
+      app.use(
+        (err: Error & { status?: number }, _req: Request, res: Response, _next: NextFunction) => {
+          res.status(err.status ?? 500).json({ error: err.message });
+        },
+      );
+      const server = app.listen(0, '127.0.0.1');
+      await new Promise<void>((resolve) => server.once('listening', resolve));
+      const port = (server.address() as AddressInfo).port;
+      try {
+        const res = await fetch(`http://127.0.0.1:${String(port)}/test`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: 'x'.repeat(5 * MIB),
+        });
+        assert.strictEqual(res.status, 413);
+        await res.text();
+      } finally {
+        await new Promise<void>((resolve, reject) => {
+          server.close((err) => (err ? reject(err) : resolve()));
+        });
+      }
+    });
+
     it('res.once("close") fires and releases budget when parseJson refuses with 413', async () => {
       // Proves STOP condition does not occur: a 413 from express.json releases budget.
       const app = express();
