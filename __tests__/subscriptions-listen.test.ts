@@ -158,8 +158,8 @@ describe('HTTP watcher fan-out and listen admission', () => {
 // for a file URI, B does not. On mutation, A must receive
 // notifications/resources/updated and B must NOT. If B receives, the shared bus
 // cross-talks across connections (the audit's Should-Fix) and step 8 installs
-// per-connection filtering. Uses the real Express server so prepareListenWatchers
-// wires the file watcher (the handler.fetch harness bypasses it).
+// per-connection filtering. Uses the real Express server so the listen's
+// Watcher group wires the file watcher (the handler.fetch harness bypasses it).
 
 describe('HTTP per-connection subscription gating (cross-talk)', () => {
   let tmpDir: string;

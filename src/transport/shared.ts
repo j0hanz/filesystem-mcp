@@ -1,16 +1,14 @@
 // Pieces both transport legs share: the runtime config contract, the JSON-RPC
-// error envelope, and the `subscriptions/listen` watcher-preparation ladder.
-// stdio and HTTP gate the same message shape; only what ends the leases
-// differs (request cancellation or completion vs response close).
+// error envelope, and the words for a `subscriptions/listen` refusal. stdio
+// and HTTP gate the same message shape; only what ends a listen's Watcher
+// group differs (request cancellation or completion vs response close).
 import { JSONRPC_VERSION, specTypeSchemas } from '@modelcontextprotocol/server';
 
 import { formatUnknownErrorMessage } from '../core/errors.ts';
-import type { PathGuard } from '../core/path.ts';
 import {
   MAX_WATCHERS,
   type WatcherAttachResult,
-  type WatcherLease,
-  type WatcherRegistry,
+  type WatcherGroupResult,
 } from '../core/watcher-registry.ts';
 
 /**
@@ -71,9 +69,6 @@ export function listenSubscriptionUris(message: unknown): string[] | undefined {
   return [...new Set(result.value.params.notifications.resourceSubscriptions ?? [])];
 }
 
-export type ListenPreparation =
-  { readonly ok: true } | { readonly ok: false; readonly message: string };
-
 const WATCHER_FAILURE_REASONS = {
   'bad-uri': 'unsupported resource URI',
   capped: `watcher limit ${MAX_WATCHERS} reached`,
@@ -92,41 +87,9 @@ function watcherFailureMessage(
   return `Cannot subscribe to ${uri}: ${why}`;
 }
 
-/**
- * Prepare every filesystem watcher named by a `subscriptions/listen` filter.
- * Each lease lands in the caller's `leases` before it is awaited, so the caller
- * can dispose a pending preparation (that URI then fails as cancelled). The
- * batch is all-or-nothing: a failed URI disposes every lease in `leases` and
- * empties it. An over-cap listen is rejected up front, before the ack and
- * before any watcher exists. On success the caller owns the leases.
- */
-export async function prepareListenWatchers(
-  uris: readonly string[],
-  pathGuard: PathGuard,
-  registry: WatcherRegistry,
-  notify: (uri: string) => void,
-  leases: WatcherLease[],
-): Promise<ListenPreparation> {
-  // The per-URI `capped` failure below would also reject, but only after
-  // creating and tearing down watchers up to the cap. Only URIs without a live
-  // watcher consume a slot.
-  const newUris = uris.filter((uri) => !registry.hasWatcher(uri));
-  const available = MAX_WATCHERS - registry.size();
-  if (newUris.length > available) {
-    return {
-      ok: false,
-      message: `subscriptions/listen asks for ${newUris.length} new URIs, but only ${available} watcher slots remain (cap ${MAX_WATCHERS}). Shorten the resourceSubscriptions list.`,
-    };
-  }
-  for (const uri of uris) {
-    const lease = registry.acquire(pathGuard, uri, notify);
-    leases.push(lease);
-    const result = await lease.ready;
-    if (!result.ok) {
-      for (const prior of leases) prior.dispose();
-      leases.length = 0;
-      return { ok: false, message: watcherFailureMessage(uri, result) };
-    }
-  }
-  return { ok: true };
+/** What a refused `subscriptions/listen` tells the client, before the ack. */
+export function listenFailureMessage(result: Exclude<WatcherGroupResult, { ok: true }>): string {
+  return result.reason === 'over-cap'
+    ? `subscriptions/listen asks for ${String(result.requested)} new URIs, but only ${String(result.available)} watcher slots remain (cap ${String(MAX_WATCHERS)}). Shorten the resourceSubscriptions list.`
+    : watcherFailureMessage(result.uri, result.failure);
 }

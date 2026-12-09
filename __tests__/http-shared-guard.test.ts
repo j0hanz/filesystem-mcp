@@ -70,7 +70,7 @@ describe('HTTP shared PathGuard (grant persistence + watcher visibility)', () =>
 
     subscription = await client.listen({ resourceSubscriptions: [uri] });
 
-    // No update means prepareListenWatchers validated against a guard
+    // No update means the Watcher group validated against a guard
     // without the grant.
     await waitForResourceUpdate(client, uri, () => writeFile(outFile, 'changed'));
   });

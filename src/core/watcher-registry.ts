@@ -416,7 +416,9 @@ export function createWatcherRegistry({ watch = defaultWatch }: { watch?: WatchF
       if (requested > available) {
         return {
           ready: Promise.resolve({ ok: false, reason: 'over-cap', requested, available }),
-          dispose: () => {},
+          dispose: () => {
+            /* nothing was acquired */
+          },
         };
       }
       const taken: WatcherLease[] = [];
