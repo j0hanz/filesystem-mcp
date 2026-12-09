@@ -430,6 +430,40 @@ describe('watcher registry', () => {
       assert.strictEqual(watchers.length, 0);
     });
 
+    it('disposing a group between two leases never takes the next one', async () => {
+      const { watch, watchers } = fakeWatch();
+      const registry = createWatcherRegistry({ watch });
+      const second = join(dir, 'd.txt');
+      await writeFile(second, 'w');
+      const first = Promise.withResolvers<string>();
+      let calls = 0;
+      const guard = {
+        validateExistingPath: (p: string) => (calls++ === 0 ? first.promise : Promise.resolve(p)),
+        isInsideAllowed: () => true,
+      } as unknown as PathGuard;
+      const secondUri = buildFileResourceUri(second);
+      const group = registry.acquireAll(
+        guard,
+        [buildFileResourceUri(filePath), secondUri],
+        () => {},
+      );
+      // Runs after the first lease settles ok, before acquireAll resumes.
+      void first.promise.then(() => {
+        group.dispose();
+      });
+      first.resolve(filePath);
+      assert.deepStrictEqual(await group.ready, {
+        ok: false,
+        reason: 'lease-failed',
+        uri: secondUri,
+        failure: { ok: false, reason: 'cancelled' },
+      });
+      await setTimeout(0);
+      assert.strictEqual(calls, 1);
+      assert.strictEqual(watchers.length, 1);
+      assert.strictEqual(registry.size(), 0);
+    });
+
     it('disposing a settled group ends its leases once and leaves other leases untouched', async () => {
       const { watch, watchers } = fakeWatch();
       const registry = createWatcherRegistry({ watch });
