@@ -24,7 +24,7 @@ import { formatUnknownErrorMessage } from '../core/errors.ts';
 import { Logger } from '../core/observability.ts';
 import type { PathGuard, ServerOptions } from '../core/path.ts';
 import { getMaxInboundMessageBytes, MIB } from '../core/util.ts';
-import type { WatcherLease, WatcherRegistry } from '../core/watcher-registry.ts';
+import type { WatcherRegistry } from '../core/watcher-registry.ts';
 import { createRuntimeState, createServer } from '../server.ts';
 import {
   assertHttpBindingPolicy,
@@ -44,7 +44,7 @@ import {
   sendJsonRpcError,
 } from './http-policy.ts';
 import type { RuntimeConfig } from './shared.ts';
-import { jsonRpcRequestId, listenSubscriptionUris, prepareListenWatchers } from './shared.ts';
+import { jsonRpcRequestId, listenFailureMessage, listenSubscriptionUris } from './shared.ts';
 
 // Must exceed the idle timeout of any proxy in front of this server, or the
 // proxy reuses connections the server already closed (intermittent 502s).
@@ -217,44 +217,34 @@ function setupExpressApp(
         return;
       }
 
-      // The response owns these leases. `close` fires once, so the listener goes
-      // on before the attach loop awaits path validation: a client gone by then
-      // cancels whatever is still pending instead of leaking it.
-      const leases: WatcherLease[] = [];
-      let released = false;
-      const release = (): void => {
-        if (released) return;
-        released = true;
-        for (const lease of leases) lease.dispose();
-      };
-      res.once('close', release);
-
-      // Over-cap listens are rejected inside prepareListenWatchers, before the ack.
-      const prepared = await prepareListenWatchers(
-        requestedUris,
-        sharedPathGuard,
-        sharedRegistry,
-        resourceUpdateSink,
-        leases,
-      );
+      // The response owns this Watcher group. `close` fires once, so the
+      // listener goes on in the same synchronous run as the acquisition, before
+      // anything awaits path validation: a client gone by then cancels whatever
+      // is still pending instead of leaking it. An over-cap listen is refused
+      // here, before the ack.
+      const group = sharedRegistry.acquireAll(sharedPathGuard, requestedUris, resourceUpdateSink);
+      res.once('close', () => {
+        group.dispose();
+      });
+      const prepared = await group.ready;
       if (!prepared.ok) {
         sendJsonRpcError(
           res,
           400,
           ProtocolErrorCode.InvalidParams,
-          prepared.message,
+          listenFailureMessage(prepared),
           jsonRpcRequestId(parsedBody),
         );
         return;
       }
 
       // A response already closed when the handler began never fires `close`.
-      if (res.closed || res.destroyed || res.writableEnded) release();
+      if (res.closed || res.destroyed || res.writableEnded) group.dispose();
 
       try {
         await modernNodeHandler(req, res, parsedBody);
       } catch (error) {
-        release();
+        group.dispose();
         throw error;
       }
     })().catch(next);

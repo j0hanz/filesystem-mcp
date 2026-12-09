@@ -16,19 +16,20 @@ import { Logger, voidSend } from '../core/observability.ts';
 import { MAX_OUTBOUND_RESULT_BYTES, MAX_STDIO_REQUEST_ID_BYTES } from '../core/outbound.ts';
 import type { ServerOptions } from '../core/path.ts';
 import { getMaxInboundMessageBytes } from '../core/util.ts';
-import type { WatcherLease } from '../core/watcher-registry.ts';
+import type { WatcherGroup } from '../core/watcher-registry.ts';
 import type { FilesystemServerContext } from '../server.ts';
 import { createRuntimeState, createServer } from '../server.ts';
 import type { RuntimeConfig } from './shared.ts';
 import {
   jsonRpcError,
   jsonRpcRequestId,
+  listenFailureMessage,
   listenSubscriptionUris,
-  prepareListenWatchers,
 } from './shared.ts';
 
 interface StdioListenState {
-  leases: WatcherLease[];
+  /** Set once the gate reaches this listen; a cancel before then finds none. */
+  group: WatcherGroup | undefined;
   cancelled: boolean;
   delivered: boolean;
 }
@@ -144,7 +145,7 @@ export async function seedRootsFromClient(
  * `req.body`. The watcher's notify sink calls `sendResourceUpdated` on the
  * pinned instance, which the router then delivers to the listening stream.
  *
- * Watcher leases are tracked by listen request ID and disposed on cancellation,
+ * Watcher groups are tracked by listen request ID and disposed on cancellation,
  * rejection, graceful completion, or connection close.
  *
  * `_config` is unused: an API key has no meaning on stdio. The parameter keeps
@@ -229,7 +230,7 @@ export function startServer(options: ServerOptions, _config?: RuntimeConfig): St
     const state = listens.get(id);
     if (!state) return;
     listens.delete(id);
-    for (const lease of state.leases) lease.dispose();
+    state.group?.dispose();
   };
 
   const cleanupConnection = (): void => {
@@ -292,7 +293,7 @@ export function startServer(options: ServerOptions, _config?: RuntimeConfig): St
 
   // Wrap the callback `serveStdio` just installed. Listen requests are admitted
   // in order. Cancellation is matched by request ID: a pending request disposes
-  // its leases at once (cancelling any acquisition still in flight) and is
+  // its Watcher group at once (cancelling any acquisition still in flight) and is
   // suppressed, its state kept until preparation exits; an active request
   // releases before the SDK closes its stream.
   //
@@ -360,7 +361,7 @@ export function startServer(options: ServerOptions, _config?: RuntimeConfig): St
         deliver(message);
         return;
       }
-      for (const lease of state.leases) lease.dispose();
+      state.group?.dispose();
       return;
     }
 
@@ -377,7 +378,7 @@ export function startServer(options: ServerOptions, _config?: RuntimeConfig): St
       return;
     }
     const state: StdioListenState = {
-      leases: [],
+      group: undefined,
       cancelled: false,
       delivered: false,
     };
@@ -389,18 +390,15 @@ export function startServer(options: ServerOptions, _config?: RuntimeConfig): St
           return;
         }
         await ensurePathGuard();
-        const prepared = await prepareListenWatchers(
-          subscriptionUris,
-          pathGuard,
-          registry,
-          sink,
-          state.leases,
-        );
+        state.group = registry.acquireAll(pathGuard, subscriptionUris, sink);
+        const prepared = await state.group.ready;
         if (!prepared.ok) {
           listens.delete(id);
           // A cancelled request was never delivered, so nothing answers it.
           if (isListenCancelled(state)) return;
-          await wire.send(jsonRpcError(ProtocolErrorCode.InvalidParams, prepared.message, id));
+          await wire.send(
+            jsonRpcError(ProtocolErrorCode.InvalidParams, listenFailureMessage(prepared), id),
+          );
           return;
         }
         if (isListenCancelled(state)) {

@@ -315,4 +315,178 @@ describe('watcher registry', () => {
     assert.equal(watchers.length, 0);
     assert.equal(registry.size(), 0);
   });
+
+  describe('acquireAll', () => {
+    const pendingGuard = () => {
+      const validation = Promise.withResolvers<string>();
+      const guard = {
+        validateExistingPath: () => validation.promise,
+        isInsideAllowed: () => true,
+      } as unknown as PathGuard;
+      return { guard, validation };
+    };
+
+    it('acquireAll refuses an over-cap group before creating any watcher', async () => {
+      const { watch, watchers } = fakeWatch();
+      const registry = createWatcherRegistry({ watch });
+      const uris = Array.from({ length: MAX_WATCHERS + 1 }, (_, i) =>
+        buildFileResourceUri(join(dir, `n${String(i)}.txt`)),
+      );
+      const group = registry.acquireAll(
+        fakeGuard(() => true),
+        uris,
+        () => {},
+      );
+      assert.deepStrictEqual(await group.ready, {
+        ok: false,
+        reason: 'over-cap',
+        requested: MAX_WATCHERS + 1,
+        available: MAX_WATCHERS,
+      });
+      assert.strictEqual(watchers.length, 0);
+      assert.strictEqual(registry.size(), 0);
+    });
+
+    it('acquireAll settles ok once every URI attaches', async () => {
+      const { watch } = fakeWatch();
+      const registry = createWatcherRegistry({ watch });
+      const second = join(dir, 'b.txt');
+      await writeFile(second, 'y');
+      const group = registry.acquireAll(
+        fakeGuard(() => true),
+        [buildFileResourceUri(filePath), buildFileResourceUri(second)],
+        () => {},
+      );
+      assert.deepStrictEqual(await group.ready, { ok: true });
+      assert.strictEqual(registry.size(), 2);
+      group.dispose();
+      assert.strictEqual(registry.size(), 0);
+    });
+
+    it('acquireAll with no URIs settles ok and creates nothing', async () => {
+      const { watch, watchers } = fakeWatch();
+      const registry = createWatcherRegistry({ watch });
+      const group = registry.acquireAll(
+        fakeGuard(() => true),
+        [],
+        () => {},
+      );
+      assert.deepStrictEqual(await group.ready, { ok: true });
+      assert.strictEqual(watchers.length, 0);
+    });
+
+    it('acquireAll stops at the first failing URI and ends every lease it took', async () => {
+      const { watch, watchers } = fakeWatch();
+      const registry = createWatcherRegistry({ watch });
+      const second = join(dir, 'c.txt');
+      await writeFile(second, 'z');
+      const bad = 'http://example.invalid/x';
+      const group = registry.acquireAll(
+        fakeGuard(() => true),
+        [buildFileResourceUri(filePath), bad, buildFileResourceUri(second)],
+        () => {},
+      );
+      assert.deepStrictEqual(await group.ready, {
+        ok: false,
+        reason: 'lease-failed',
+        uri: bad,
+        failure: { ok: false, reason: 'bad-uri' },
+      });
+      assert.strictEqual(watchers.length, 1);
+      assert.strictEqual(watchers[0]?.closed, true);
+      assert.strictEqual(registry.size(), 0);
+    });
+
+    it('disposing a pending group cancels acquisition', async () => {
+      const { watch, watchers } = fakeWatch();
+      const registry = createWatcherRegistry({ watch });
+      const { guard, validation } = pendingGuard();
+      const group = registry.acquireAll(guard, [buildFileResourceUri(filePath)], () => {});
+      group.dispose();
+      validation.resolve(filePath);
+      const result = await group.ready;
+      assert.ok(
+        !result.ok && result.reason === 'lease-failed' && result.failure.reason === 'cancelled',
+        JSON.stringify(result),
+      );
+      await setTimeout(0);
+      assert.strictEqual(watchers.length, 0);
+      assert.strictEqual(registry.size(), 0);
+    });
+
+    it('destroying the registry fails a pending group as cancelled', async () => {
+      const { watch, watchers } = fakeWatch();
+      const registry = createWatcherRegistry({ watch });
+      const { guard, validation } = pendingGuard();
+      const group = registry.acquireAll(guard, [buildFileResourceUri(filePath)], () => {});
+      registry.destroy();
+      validation.resolve(filePath);
+      const result = await group.ready;
+      assert.ok(
+        !result.ok && result.reason === 'lease-failed' && result.failure.reason === 'cancelled',
+        JSON.stringify(result),
+      );
+      await setTimeout(0);
+      assert.strictEqual(watchers.length, 0);
+    });
+
+    it('disposing a group between two leases never takes the next one', async () => {
+      const { watch, watchers } = fakeWatch();
+      const registry = createWatcherRegistry({ watch });
+      const second = join(dir, 'd.txt');
+      await writeFile(second, 'w');
+      const first = Promise.withResolvers<string>();
+      let calls = 0;
+      const guard = {
+        validateExistingPath: (p: string) => (calls++ === 0 ? first.promise : Promise.resolve(p)),
+        isInsideAllowed: () => true,
+      } as unknown as PathGuard;
+      const secondUri = buildFileResourceUri(second);
+      const group = registry.acquireAll(
+        guard,
+        [buildFileResourceUri(filePath), secondUri],
+        () => {},
+      );
+      // Runs after the first lease settles ok, before acquireAll resumes.
+      void first.promise.then(() => {
+        group.dispose();
+      });
+      first.resolve(filePath);
+      assert.deepStrictEqual(await group.ready, {
+        ok: false,
+        reason: 'lease-failed',
+        uri: secondUri,
+        failure: { ok: false, reason: 'cancelled' },
+      });
+      await setTimeout(0);
+      assert.strictEqual(calls, 1);
+      assert.strictEqual(watchers.length, 1);
+      assert.strictEqual(registry.size(), 0);
+    });
+
+    it('disposing a settled group ends its leases once and leaves other leases untouched', async () => {
+      const { watch, watchers } = fakeWatch();
+      const registry = createWatcherRegistry({ watch });
+      const uri = buildFileResourceUri(filePath);
+      const guard = fakeGuard(() => true);
+      let other = 0;
+      let grouped = 0;
+      const lease = registry.acquire(guard, uri, () => {
+        other += 1;
+      });
+      assert.deepStrictEqual(await lease.ready, { ok: true });
+      const group = registry.acquireAll(guard, [uri], () => {
+        grouped += 1;
+      });
+      assert.deepStrictEqual(await group.ready, { ok: true });
+      group.dispose();
+      group.dispose();
+      assert.strictEqual(registry.size(), 1);
+      watchers[0]?.fire(basename(filePath));
+      await setTimeout(100);
+      assert.strictEqual(grouped, 0);
+      assert.strictEqual(other, 1);
+      lease.dispose();
+    });
+  });
 });

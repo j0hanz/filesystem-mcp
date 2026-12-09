@@ -45,6 +45,32 @@ export interface WatcherLease {
   dispose(): void;
 }
 
+/**
+ * How a group acquisition ended. `over-cap` means the group asked for more
+ * new watchers than the cap leaves, and nothing was acquired; `lease-failed`
+ * names the first URI whose lease failed and why.
+ */
+export type WatcherGroupResult =
+  | { readonly ok: true }
+  | {
+      readonly ok: false;
+      readonly reason: 'over-cap';
+      readonly requested: number;
+      readonly available: number;
+    }
+  | {
+      readonly ok: false;
+      readonly reason: 'lease-failed';
+      readonly uri: string;
+      readonly failure: Exclude<WatcherAttachResult, { ok: true }>;
+    };
+
+/** A listen's Watcher leases held as one: all or none, ended together, exactly once. */
+export interface WatcherGroup {
+  readonly ready: Promise<WatcherGroupResult>;
+  dispose(): void;
+}
+
 /** The `fs.watch` surface the registry uses; injectable so tests can fire events and errors. */
 export type WatchFn = (
   path: string,
@@ -334,10 +360,10 @@ export function createWatcherRegistry({ watch = defaultWatch }: { watch?: WatchF
     settle(record, attach(uri, resolved, pathGuard) ? OK : { ok: false, reason: 'attach-failed' });
   };
 
-  return {
+  const registry = {
     hasWatcher,
 
-    /** Live watcher count, for pre-checking a batched listen against remaining capacity. */
+    /** Live watcher count. */
     size: (): number => byPath.size,
 
     /**
@@ -345,8 +371,8 @@ export function createWatcherRegistry({ watch = defaultWatch }: { watch?: WatchF
      * (2025 era) and the `subscriptions/listen` filter (modern era, HTTP and
      * stdio). Returns the lease at once; `ready` never rejects — it reports the
      * outcome and lets each caller decide what that is worth: subscribe owes its
-     * caller a precise error, and listen (`prepareListenWatchers`) treats the
-     * batch as all-or-nothing. Every acquisition is an independent lease, even
+     * caller a precise error, and listen (`acquireAll`) treats the batch as
+     * all-or-nothing. Every acquisition is an independent lease, even
      * for one URI; URIs that resolve to one real path share one watcher.
      */
     acquire(pathGuard: PathGuard, uri: string, notify: (uri: string) => void): WatcherLease {
@@ -371,6 +397,58 @@ export function createWatcherRegistry({ watch = defaultWatch }: { watch?: WatchF
       set.add(record);
       void start(record, pathGuard);
       return lease;
+    },
+
+    /**
+     * A listen's leases as one group. The cap is checked up front, and only URIs
+     * without a live watcher count against it: an alias URI counts once more
+     * here, while the per-path cap inside `acquire` stays exact. Leases are
+     * taken one at a time, the first before this returns, so a caller can
+     * dispose the group at once. The first failure ends every lease taken.
+     */
+    acquireAll(
+      pathGuard: PathGuard,
+      uris: readonly string[],
+      notify: (uri: string) => void,
+    ): WatcherGroup {
+      const requested = uris.filter((uri) => !hasWatcher(uri)).length;
+      const available = MAX_WATCHERS - byPath.size;
+      if (requested > available) {
+        return {
+          ready: Promise.resolve({ ok: false, reason: 'over-cap', requested, available }),
+          dispose: () => {
+            /* nothing was acquired */
+          },
+        };
+      }
+      const taken: WatcherLease[] = [];
+      let ended = false;
+      const dispose = (): void => {
+        if (ended) return;
+        ended = true;
+        for (const lease of taken) lease.dispose();
+      };
+      const run = async (): Promise<WatcherGroupResult> => {
+        for (const uri of uris) {
+          // Ended between two leases: the next one is never taken.
+          if (ended)
+            return {
+              ok: false,
+              reason: 'lease-failed',
+              uri,
+              failure: { ok: false, reason: 'cancelled' },
+            };
+          const lease = registry.acquire(pathGuard, uri, notify);
+          taken.push(lease);
+          const result = await lease.ready;
+          if (!result.ok) {
+            dispose();
+            return { ok: false, reason: 'lease-failed', uri, failure: result };
+          }
+        }
+        return { ok: true };
+      };
+      return { ready: run(), dispose };
     },
 
     destroy(): void {
@@ -400,6 +478,7 @@ export function createWatcherRegistry({ watch = defaultWatch }: { watch?: WatchF
       guards.clear();
     },
   };
+  return registry;
 }
 
 export type WatcherRegistry = ReturnType<typeof createWatcherRegistry>;
