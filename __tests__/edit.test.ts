@@ -6,7 +6,7 @@ import { setTimeout as sleep } from 'node:timers/promises';
 
 import type * as z from 'zod/v4';
 
-import { applyEdits } from '../src/core/edits.ts';
+import { applyEdits, type EditSpec } from '../src/core/edits.ts';
 import { ErrorCode, FsError, isNodeError } from '../src/core/errors.ts';
 import { GuardedFileSystem } from '../src/core/fs.ts';
 import { viewText } from '../src/core/text-view.ts';
@@ -405,32 +405,21 @@ describe('edit body', () => {
   // The flexible match absorbs the file's indentation, so newText written at
   // oldText's indentation must be mapped back onto the file's own.
   it('with ignoreWhitespace re-indents newText to the matched lines', async () => {
-    const spaces = await writeTestFile(
-      root,
-      'reindent/spaces.js',
-      'function f() {\n    if (x) {\n        y();\n    }\n}\n',
-    );
-    const spaced = await edit({
-      path: spaces,
-      edits: [{ oldText: 'if (x) {\n  y();\n}', newText: 'if (x) {\n  z();\n}' }],
-      ignoreWhitespace: true,
-    });
-    assert.notStrictEqual(spaced.isError, true);
     assert.strictEqual(
-      await readFile(spaces, 'utf-8'),
+      await applyOn('function f() {\n    if (x) {\n        y();\n    }\n}\n', [
+        { oldText: 'if (x) {\n  y();\n}', newText: 'if (x) {\n  z();\n}' },
+      ]),
       'function f() {\n    if (x) {\n        z();\n    }\n}\n',
     );
 
     // The file's tabs are reused literally, and an inserted line takes the
     // indentation of the oldText line it is indented like.
-    const tabs = await writeTestFile(root, 'reindent/tabs.js', '\tif (x) {\n\t\ty();\n\t}\n');
-    const tabbed = await edit({
-      path: tabs,
-      edits: [{ oldText: 'if (x) {\n  y();\n}', newText: 'if (x) {\n  z();\n  w();\n}' }],
-      ignoreWhitespace: true,
-    });
-    assert.notStrictEqual(tabbed.isError, true);
-    assert.strictEqual(await readFile(tabs, 'utf-8'), '\tif (x) {\n\t\tz();\n\t\tw();\n\t}\n');
+    assert.strictEqual(
+      await applyOn('\tif (x) {\n\t\ty();\n\t}\n', [
+        { oldText: 'if (x) {\n  y();\n}', newText: 'if (x) {\n  z();\n  w();\n}' },
+      ]),
+      '\tif (x) {\n\t\tz();\n\t\tw();\n\t}\n',
+    );
   });
 
   // F1: a caller that flattens oldText but copies the file's real indentation
@@ -438,20 +427,17 @@ describe('edit body', () => {
   it('with ignoreWhitespace keeps newText already at the file indentation', async () => {
     const source = 'function search(term) {\n    const t = 1;\n    return t;\n}\n';
     for (const ignoreWhitespace of [true, false]) {
-      const file = await writeTestFile(root, `reindent/abs-${String(ignoreWhitespace)}.js`, source);
-      const result = await edit({
-        path: file,
-        edits: [
-          {
-            oldText: 'function search(term) {\nconst t = 1;',
-            newText: 'function search(term) {\n    const t = 2;',
-          },
-        ],
-        ignoreWhitespace,
-      });
-      assert.notStrictEqual(result.isError, true);
       assert.strictEqual(
-        await readFile(file, 'utf-8'),
+        await applyOn(
+          source,
+          [
+            {
+              oldText: 'function search(term) {\nconst t = 1;',
+              newText: 'function search(term) {\n    const t = 2;',
+            },
+          ],
+          ignoreWhitespace,
+        ),
         'function search(term) {\n    const t = 2;\n    return t;\n}\n',
         `ignoreWhitespace=${String(ignoreWhitespace)}`,
       );
@@ -462,105 +448,67 @@ describe('edit body', () => {
   // so that indent must be part of the match or line 1 of newText doubles it.
   it('with ignoreWhitespace places an indented first line without doubling it', async () => {
     const source = 'class A {\n    m() {\n        x();\n    }\n}\n';
-    const absolute = await writeTestFile(root, 'reindent/first-abs.js', source);
-    await edit({
-      path: absolute,
-      edits: [{ oldText: 'm() {\nx();', newText: '    m() {\n        y();' }],
-      ignoreWhitespace: true,
-    });
     assert.strictEqual(
-      await readFile(absolute, 'utf-8'),
+      await applyOn(source, [{ oldText: 'm() {\nx();', newText: '    m() {\n        y();' }]),
       'class A {\n    m() {\n        y();\n    }\n}\n',
     );
-
-    const relative = await writeTestFile(root, 'reindent/first-rel.js', source);
-    await edit({
-      path: relative,
-      edits: [{ oldText: 'm() {\nx();', newText: 'm() {\n  y();' }],
-      ignoreWhitespace: true,
-    });
     assert.strictEqual(
-      await readFile(relative, 'utf-8'),
+      await applyOn(source, [{ oldText: 'm() {\nx();', newText: 'm() {\n  y();' }]),
       'class A {\n    m() {\n          y();\n    }\n}\n',
     );
   });
 
   it('with ignoreWhitespace keeps every line of an absolute newText at one depth', async () => {
-    const file = await writeTestFile(root, 'reindent/same-depth.js', '  a();\n  b();\n');
-    await edit({
-      path: file,
-      edits: [{ oldText: 'a();\nb();', newText: '    a();\n    b();' }],
-      ignoreWhitespace: true,
-    });
-    assert.strictEqual(await readFile(file, 'utf-8'), '    a();\n    b();\n');
+    assert.strictEqual(
+      await applyOn('  a();\n  b();\n', [{ oldText: 'a();\nb();', newText: '    a();\n    b();' }]),
+      '    a();\n    b();\n',
+    );
   });
 
   it('with ignoreWhitespace keeps relative newText relative', async () => {
-    const file = await writeTestFile(
-      root,
-      'reindent/rel.js',
-      'function search(term) {\n    const t = 1;\n    return t;\n}\n',
-    );
-    await edit({
-      path: file,
-      edits: [
+    assert.strictEqual(
+      await applyOn('function search(term) {\n    const t = 1;\n    return t;\n}\n', [
         {
           oldText: 'function search(term) {\nconst t = 1;',
           newText: 'function search(term) {\n  const t = 2;',
         },
-      ],
-      ignoreWhitespace: true,
-    });
-    assert.strictEqual(
-      await readFile(file, 'utf-8'),
+      ]),
       'function search(term) {\n      const t = 2;\n    return t;\n}\n',
     );
   });
 
   it('with ignoreWhitespace compares tab and space indentation literally', async () => {
     const source = '\tif (x) {\n\t\ty();\n\t}\n';
-    const tabs = await writeTestFile(root, 'reindent/lit-tabs.js', source);
-    await edit({
-      path: tabs,
-      edits: [{ oldText: 'if (x) {\ny();\n}', newText: '\tif (x) {\n\t\tz();\n\t}' }],
-      ignoreWhitespace: true,
-    });
-    assert.strictEqual(await readFile(tabs, 'utf-8'), '\tif (x) {\n\t\tz();\n\t}\n');
-
-    const spaces = await writeTestFile(root, 'reindent/lit-spaces.js', source);
-    await edit({
-      path: spaces,
-      edits: [{ oldText: 'if (x) {\ny();\n}', newText: 'if (x) {\n        z();\n    }' }],
-      ignoreWhitespace: true,
-    });
-    assert.strictEqual(await readFile(spaces, 'utf-8'), '\tif (x) {\n\t\t        z();\n\t    }\n');
+    assert.strictEqual(
+      await applyOn(source, [
+        { oldText: 'if (x) {\ny();\n}', newText: '\tif (x) {\n\t\tz();\n\t}' },
+      ]),
+      '\tif (x) {\n\t\tz();\n\t}\n',
+    );
+    assert.strictEqual(
+      await applyOn(source, [
+        { oldText: 'if (x) {\ny();\n}', newText: 'if (x) {\n        z();\n    }' },
+      ]),
+      '\tif (x) {\n\t\t        z();\n\t    }\n',
+    );
   });
 
   // A flat first line with an indented second one is a new nesting level, not
   // newText already at the file's indentation.
   it('with ignoreWhitespace nests a line under a new block', async () => {
-    const file = await writeTestFile(root, 'reindent/nest.py', 'def f():\n    x = 1\n    y = 2\n');
-    await edit({
-      path: file,
-      edits: [{ oldText: 'x = 1\ny = 2', newText: 'if x:\n    y = 2' }],
-      ignoreWhitespace: true,
-    });
-    assert.strictEqual(await readFile(file, 'utf-8'), 'def f():\n    if x:\n        y = 2\n');
+    assert.strictEqual(
+      await applyOn('def f():\n    x = 1\n    y = 2\n', [
+        { oldText: 'x = 1\ny = 2', newText: 'if x:\n    y = 2' },
+      ]),
+      'def f():\n    if x:\n        y = 2\n',
+    );
   });
 
   it('with ignoreWhitespace keeps a first line shallower than oldText at the file indent', async () => {
-    const file = await writeTestFile(
-      root,
-      'reindent/shallow-head.js',
-      'class A {\n    m() {\n        x();\n    }\n}\n',
-    );
-    await edit({
-      path: file,
-      edits: [{ oldText: '  m() {\nx();', newText: 'm() {\ny();' }],
-      ignoreWhitespace: true,
-    });
     assert.strictEqual(
-      await readFile(file, 'utf-8'),
+      await applyOn('class A {\n    m() {\n        x();\n    }\n}\n', [
+        { oldText: '  m() {\nx();', newText: 'm() {\ny();' },
+      ]),
       'class A {\n    m() {\n        y();\n    }\n}\n',
     );
   });
@@ -1162,6 +1110,14 @@ const SENTINEL = '\u0001';
 
 const isInvalidInput = (error: unknown): boolean =>
   error instanceof FsError && error.code === ErrorCode.INVALID_INPUT;
+
+/** `edits` applied to `disk` through its Text view, as the file would be written. */
+async function applyOn(disk: string, edits: EditSpec[], ignoreWhitespace = true): Promise<string> {
+  const view = viewText(disk);
+  return view.restore(
+    (await applyEdits(view.text, view, edits, ignoreWhitespace, undefined)).content,
+  );
+}
 
 /** One edit over `content` as its Text view sees it. */
 async function applyOne(content: string, oldText: string, newText: string, flex: boolean) {
