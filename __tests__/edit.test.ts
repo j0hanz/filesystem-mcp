@@ -1159,7 +1159,11 @@ describe('applyEdits matching', () => {
       const result = await applyOne(content, oldText, SENTINEL, true);
       assert.strictEqual(result.appliedEdits, 1, label);
       assert.ok(result.content.includes(SENTINEL), label);
-      assert.ok(result.content.endsWith(content.slice(first.start + first.length)), label);
+      assert.strictEqual(
+        result.content.slice(result.content.indexOf(SENTINEL) + 1),
+        content.slice(first.start + first.length),
+        label,
+      );
       assert.ok(
         result.content.startsWith(content.slice(0, first.start).replace(/[ \t]*$/u, '')),
         label,
@@ -1173,7 +1177,7 @@ describe('applyEdits matching', () => {
   it('a Flexible match applies a 5,000-line oldText', async () => {
     const body = `${Array.from({ length: 5000 }, (_, i) => `    line_${String(i)} = value(${String(i)});`).join('\n')}\n`;
     const result = await applyOne(body, body.replaceAll('    ', '  '), 'X', true);
-    assert.strictEqual(result.appliedEdits, 1);
+    assert.strictEqual(result.content, 'X');
   });
 
   it('an exact match agrees with indexOf', async () => {
