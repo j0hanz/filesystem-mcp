@@ -103,6 +103,17 @@ mixed endings a regex sees each CRLF as LF, so `$` matches before it and
 `\r\n` matches nothing; a literal needle sees that text as written.
 _Avoid_: matcher selection, dispatch, engine choice, fast path
 
+**Flexible match**:
+How `edit` finds an `oldText` whose whitespace differs from the file's: a run
+of spaces may differ in width or kind, but a line break stays a line break and
+two words never merge. A caller who asks for it always gets it; a caller who
+asks for exact text gets it as a retry only when the exact text matches nowhere
+and the flexible match finds exactly one place. The matched lines keep their
+own indentation: `newText` is shifted onto it, unless it is already written at
+that depth. A second match is refused, never picked.
+_Avoid_: fuzzy match, whitespace-insensitive match, Match plan (the engine of
+search and replace, which `edit` does not use)
+
 ## Writes
 
 **Rewrite**:
