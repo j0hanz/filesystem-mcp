@@ -6,9 +6,11 @@ import { setTimeout as sleep } from 'node:timers/promises';
 
 import type * as z from 'zod/v4';
 
+import { applyEdits } from '../src/core/edits.ts';
 import { ErrorCode, FsError, isNodeError } from '../src/core/errors.ts';
 import { GuardedFileSystem } from '../src/core/fs.ts';
-import { EDIT, findFrom, type FlexMatch, flexMatches } from '../src/tools/edit.ts';
+import { viewText } from '../src/core/text-view.ts';
+import { EDIT } from '../src/tools/edit.ts';
 import {
   cleanupTestRoot,
   createTestClientPair,
@@ -1079,6 +1081,11 @@ function oraclePattern(oldText: string): string {
   return pattern;
 }
 
+interface FlexMatch {
+  start: number;
+  length: number;
+}
+
 const LIMIT = 6;
 
 function oracle(content: string, oldText: string, from: number): FlexMatch[] {
@@ -1089,15 +1096,6 @@ function oracle(content: string, oldText: string, from: number): FlexMatch[] {
     if (found.length === LIMIT) break;
   }
   return found;
-}
-
-function take<T>(items: Iterable<T>, n: number): T[] {
-  const out: T[] = [];
-  for (const item of items) {
-    if (out.length === n) break;
-    out.push(item);
-  }
-  return out;
 }
 
 const PIECES = [
@@ -1160,36 +1158,106 @@ function* generatedCases(
   }
 }
 
-describe('flexMatches', () => {
-  it('flexMatches treats every UTF-16 unit as the whitespace class says', () => {
+const SENTINEL = '\u0001';
+
+const isInvalidInput = (error: unknown): boolean =>
+  error instanceof FsError && error.code === ErrorCode.INVALID_INPUT;
+
+/** One edit over `content` as its Text view sees it. */
+async function applyOne(content: string, oldText: string, newText: string, flex: boolean) {
+  const view = viewText(content);
+  return applyEdits(view.text, view, [{ oldText, newText }], flex, undefined);
+}
+
+describe('applyEdits matching', () => {
+  it('a Flexible match treats every UTF-16 unit as the whitespace class says', async () => {
     for (let code = 0; code <= 0xffff; code++) {
       const unit = String.fromCharCode(code);
       const horizontal = code !== 10 && code !== 0xfeff && /\s/u.test(unit);
-      assert.strictEqual(
-        [...flexMatches(`a${unit}b`, 'a b')].length,
-        horizontal ? 1 : 0,
-        `U+${code.toString(16)}`,
-      );
+      const result = await applyOne(`a${unit}b`, 'a b', 'X', true);
+      assert.strictEqual(result.appliedEdits, horizontal ? 1 : 0, `U+${code.toString(16)}`);
     }
   });
 
-  it('flexMatches equals the old flexible pattern on generated cases', () => {
+  it('a Flexible match agrees with the old flexible pattern on generated cases', async () => {
+    const seen = { missed: 0, ambiguous: 0, applied: 0 };
     for (const { content, oldText, from } of generatedCases(3000)) {
-      const got = take(flexMatches(content, oldText, from), LIMIT);
-      assert.deepStrictEqual(
-        got,
-        oracle(content, oldText, from),
-        JSON.stringify({ content, oldText, from }),
+      if (from !== 0 || viewText(content).text !== content) continue;
+      const label = JSON.stringify({ content, oldText });
+      const found = oracle(content, oldText, 0);
+      const [first] = found;
+      if (!first) {
+        const result = await applyOne(content, oldText, SENTINEL, true);
+        assert.strictEqual(result.unmatchedEdits.length, 1, label);
+        seen.missed += 1;
+        continue;
+      }
+      // edit looks once more from just past the match's first non-whitespace code point.
+      const at = first.start + content.slice(first.start, first.start + first.length).search(/\S/u);
+      const past = at + ((content.codePointAt(at) ?? 0) > 0xffff ? 2 : 1);
+      if (found.length > 1 || oracle(content, oldText, past).length > 0) {
+        await assert.rejects(applyOne(content, oldText, SENTINEL, true), isInvalidInput, label);
+        seen.ambiguous += 1;
+        continue;
+      }
+      const result = await applyOne(content, oldText, SENTINEL, true);
+      assert.strictEqual(result.appliedEdits, 1, label);
+      assert.ok(result.content.includes(SENTINEL), label);
+      assert.ok(result.content.endsWith(content.slice(first.start + first.length)), label);
+      assert.ok(
+        result.content.startsWith(content.slice(0, first.start).replace(/[ \t]*$/u, '')),
+        label,
       );
+      seen.applied += 1;
+    }
+    // Every branch must be reached, or the agreement above is vacuous.
+    assert.ok(seen.missed > 0 && seen.ambiguous > 0 && seen.applied > 0, JSON.stringify(seen));
+  });
+
+  it('a Flexible match applies a 5,000-line oldText', async () => {
+    const body = `${Array.from({ length: 5000 }, (_, i) => `    line_${String(i)} = value(${String(i)});`).join('\n')}\n`;
+    const result = await applyOne(body, body.replaceAll('    ', '  '), 'X', true);
+    assert.strictEqual(result.appliedEdits, 1);
+  });
+
+  it('an exact match agrees with indexOf', async () => {
+    const cases: [string, string][] = [
+      ['abcabcabc', 'abc'],
+      ['x😀y😀z', '😀'],
+      ['x😀y😀z', '😀y'],
+      ['aaaaaaaaaaaaaaaaaaaaaaaaaaaa', 'a'.repeat(20)],
+      [`${'a'.repeat(40)}b${'a'.repeat(40)}`, `${'a'.repeat(20)}b`],
+      ['abc', 'abcd'],
+      ['abc', 'c'],
+    ];
+    for (const [content, literal] of cases) {
+      const label = JSON.stringify([content, literal]);
+      const first = content.indexOf(literal);
+      const second =
+        first === -1
+          ? -1
+          : content.indexOf(literal, first + ((content.codePointAt(first) ?? 0) > 0xffff ? 2 : 1));
+      if (first === -1) {
+        const result = await applyOne(content, literal, SENTINEL, false);
+        assert.strictEqual(result.unmatchedEdits.length, 1, label);
+      } else if (second !== -1) {
+        await assert.rejects(applyOne(content, literal, SENTINEL, false), isInvalidInput, label);
+      } else {
+        const result = await applyOne(content, literal, SENTINEL, false);
+        assert.strictEqual(
+          result.content,
+          content.slice(0, first) + SENTINEL + content.slice(first + literal.length),
+          label,
+        );
+      }
     }
   });
 
-  it('flexMatches applies a 5,000-line oldText', () => {
-    const body = `${Array.from({ length: 5000 }, (_, i) => `    line_${String(i)} = value(${String(i)});`).join('\n')}\n`;
-    assert.deepStrictEqual(
-      [...flexMatches(body, body.replaceAll('    ', '  '))],
-      [{ start: 0, length: body.length }],
-    );
+  it('a miss whose Flexible retry hits twice stays unapplied', async () => {
+    const result = await applyOne('a  b\na\tb\n', 'a b', 'x', false);
+    assert.deepStrictEqual(result.unmatchedEdits, ['a b']);
+    assert.deepStrictEqual(result.ambiguousFlex, [2]);
+    assert.strictEqual(result.content, 'a  b\na\tb\n');
   });
 });
 
@@ -1387,29 +1455,5 @@ describe('edit whitespace walk stays responsive', () => {
     assert.ok(longest < 1000, `longest gap ${String(longest)} ms`);
     assert.ok(Date.now() - t0 < 2000, `took ${String(Date.now() - t0)} ms`);
     await unchanged();
-  });
-
-  it('findFrom equals indexOf', () => {
-    const cases: [string, string, number][] = [
-      ['abcabcabc', 'abc', 0],
-      ['abcabcabc', 'abc', 1],
-      ['abcabcabc', 'abc', 7],
-      ['x😀y😀z', '😀', 0],
-      ['x😀y😀z', '😀y', 2],
-      ['aaaaaaaaaaaaaaaaaaaaaaaaaaaa', 'a'.repeat(20), 3],
-      [`${'a'.repeat(40)}b${'a'.repeat(40)}`, `${'a'.repeat(20)}b`, 0],
-      ['abc', 'abcd', 0],
-      ['abc', 'c', 5],
-    ];
-    for (const [content, literal, from] of cases) {
-      const walk = findFrom(content, literal, from);
-      let r = walk.next();
-      while (!r.done) r = walk.next();
-      assert.strictEqual(
-        r.value,
-        content.indexOf(literal, from),
-        JSON.stringify([content, literal, from]),
-      );
-    }
   });
 });
