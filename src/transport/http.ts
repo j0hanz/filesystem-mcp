@@ -19,7 +19,6 @@ import { createServer as createHttpServer } from 'node:http';
 import express from 'express';
 import type { Express, NextFunction, Request, Response } from 'express';
 
-import { getRootBoundary, parseEnvInt, parseTrueEnvFlag } from '../core/config.ts';
 import { formatUnknownErrorMessage } from '../core/errors.ts';
 import { Logger } from '../core/observability.ts';
 import type { PathGuard, ServerOptions } from '../core/path.ts';
@@ -27,20 +26,17 @@ import { getMaxInboundMessageBytes, MIB } from '../core/util.ts';
 import type { WatcherRegistry } from '../core/watcher-registry.ts';
 import { createRuntimeState, createServer } from '../server.ts';
 import {
-  assertHttpBindingPolicy,
-  assertHttpHostPolicy,
   bearerAuthMiddleware,
-  computeAllowedOriginHostnames,
   corsMiddleware,
   createBodyBudget,
   createRateLimiter,
+  type EndpointPolicy,
   formatHttpHost,
   isLoopbackHttpHost,
   JSONRPC_SERVER_ERROR,
   protectedResourceUrl,
   type RateLimiterMiddleware,
-  resolveAllowedHosts,
-  resolveTrustProxySetting,
+  resolveEndpointPolicy,
   sendJsonRpcError,
 } from './http-policy.ts';
 import type { RuntimeConfig } from './shared.ts';
@@ -94,19 +90,13 @@ function errorHandlerMiddleware(
 }
 
 function setupExpressApp(
-  httpHost: string,
-  apiKey: string | undefined,
-  allowedHosts: string[],
+  policy: EndpointPolicy,
   modernNodeHandler: (req: Request, res: Response, parsedBody?: unknown) => Promise<void>,
   sharedPathGuard: PathGuard,
   sharedRegistry: WatcherRegistry,
   notifier: ServerNotifier,
-  trustProxy: string | undefined,
 ): Express {
-  const allowedOriginHostnames = computeAllowedOriginHostnames(process.env['FS_ALLOWED_ORIGINS']);
-  // Read once here and passed down, like every other env-derived policy input:
-  // http-policy holds no state and reads no env of its own.
-  const publicUrl = process.env['FS_PUBLIC_URL'];
+  const { httpHost, apiKey, allowedHosts, allowedOriginHostnames, publicUrl, trustProxy } = policy;
 
   // Assembled from the SDK's own gates rather than `createMcpExpressApp`,
   // which mounts `express.json()` for the whole app: that would parse every
@@ -114,9 +104,10 @@ function setupExpressApp(
   // and Origin validation still run first and app-wide, mounted by the same
   // rules `createMcpExpressApp` applies to these inputs.
   const app = express();
-  if (allowedHosts.length > 0) app.use(hostHeaderValidation(allowedHosts));
+  // The SDK gates take mutable arrays; the policy stays readonly.
+  if (allowedHosts.length > 0) app.use(hostHeaderValidation([...allowedHosts]));
   if (allowedOriginHostnames.length > 0) {
-    app.use(originValidation(allowedOriginHostnames));
+    app.use(originValidation([...allowedOriginHostnames]));
   } else if (isLoopbackHttpHost(httpHost)) {
     // An all-blank FS_ALLOWED_ORIGINS on a loopback bind keeps the localhost
     // default (see isOriginAllowed in http-policy.ts).
@@ -127,18 +118,9 @@ function setupExpressApp(
     app.set('trust proxy', trustProxy);
   }
 
-  if (allowedHosts.length === 0) {
-    Logger.warn(
-      '[HTTP] FS_ALLOW_UNRESTRICTED_HOSTS is set: binding globally without Host validation.',
-    );
-  }
-
   app.use('/mcp', corsMiddleware(allowedOriginHostnames));
 
-  // Unconditional: the spec's rate-limit MUST is not scoped to authenticated
-  // binds. A keyless bind is loopback-only, so the cap is looser, not absent.
-  const rpm = parseEnvInt('FS_RATE_LIMIT_RPM', apiKey ? 120 : 6_000, 1, 100_000);
-  const rateLimiter = createRateLimiter(rpm);
+  const rateLimiter = createRateLimiter(policy.rateLimitRpm);
   app.use('/mcp', rateLimiter);
   app.locals['rateLimiter'] = rateLimiter;
 
@@ -270,26 +252,8 @@ export async function startHttpServer(
   options: ServerOptions,
   config: RuntimeConfig = {},
 ): Promise<Server> {
-  const httpHost = config.httpHost ?? '127.0.0.1';
-  const { apiKey } = config;
-  assertHttpBindingPolicy(httpHost, apiKey);
-  if (apiKey === undefined) {
-    Logger.warn(
-      '[HTTP] No API key set: any local user or process can call this server and approve its own access grants. Set FS_API_KEY, and use --root-boundary to limit grants.',
-    );
-  } else if (!isLoopbackHttpHost(httpHost) && getRootBoundary() === undefined) {
-    Logger.warn(
-      '[HTTP] Listening beyond loopback with no root boundary: any client holding the API key can approve its own access grants and add folders. Set --root-boundary to limit grants.',
-    );
-  }
-  const allowedHosts = resolveAllowedHosts(httpHost, process.env['FS_ALLOWED_HOSTS']);
-  assertHttpHostPolicy(
-    httpHost,
-    allowedHosts,
-    parseTrueEnvFlag(process.env['FS_ALLOW_UNRESTRICTED_HOSTS'], 'FS_ALLOW_UNRESTRICTED_HOSTS'),
-  );
-  // Validated with the other bind policy, before any server state exists.
-  const trustProxy = resolveTrustProxySetting(process.env['FS_TRUST_PROXY']);
+  const policy = resolveEndpointPolicy(config);
+  const { httpHost, apiKey } = policy;
 
   // One state for the whole endpoint. The modern leg builds a fresh McpServer
   // per request, so per-request state would discard every accepted access
@@ -347,14 +311,11 @@ export async function startHttpServer(
   });
 
   const app = setupExpressApp(
-    httpHost,
-    apiKey,
-    allowedHosts,
+    policy,
     modernNodeHandler,
     state.pathGuard,
     state.watcherRegistry,
     modernHandler.notify,
-    trustProxy,
   );
 
   const httpServer = createHttpServer(app);

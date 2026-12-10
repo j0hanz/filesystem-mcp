@@ -10,9 +10,11 @@ import { createHash, timingSafeEqual } from 'node:crypto';
 
 import type { NextFunction, Request, RequestHandler, Response } from 'express';
 
+import { getRootBoundary, parseEnvInt, parseTrueEnvFlag } from '../core/config.ts';
 import { ErrorCode, FsError } from '../core/errors.ts';
 import { Logger } from '../core/observability.ts';
 import { MIB, splitCsvList } from '../core/util.ts';
+import type { RuntimeConfig } from './shared.ts';
 import { jsonRpcError } from './shared.ts';
 
 const MAX_BEARER_TOKEN_LENGTH = 4096;
@@ -203,6 +205,67 @@ export function assertHttpHostPolicy(
     ErrorCode.PERMISSION_DENIED,
     `Refusing to bind wildcard host '${host}' without FS_ALLOWED_HOSTS. Set it to the hostnames clients send, or set FS_ALLOW_UNRESTRICTED_HOSTS=true to accept the risk.`,
   );
+}
+
+// ─── Endpoint policy ───────────────────────────────────────────────────────────
+
+/**
+ * The HTTP endpoint's startup choices, settled once. Host and API key come from
+ * the RuntimeConfig the CLI built; the rest are env-only and, having no flag,
+ * are not Settings (ADR-017 amendment).
+ */
+export interface EndpointPolicy {
+  readonly httpHost: string;
+  readonly apiKey: string | undefined;
+  /** Empty means no Host validation: only reachable under FS_ALLOW_UNRESTRICTED_HOSTS. */
+  readonly allowedHosts: readonly string[];
+  readonly allowedOriginHostnames: readonly string[];
+  readonly publicUrl: string | undefined;
+  readonly rateLimitRpm: number;
+  readonly trustProxy: string | undefined;
+}
+
+/**
+ * Read the endpoint's env once and run the bind checks, before any server state
+ * exists. Throws on a refused bind; logs the startup warnings.
+ */
+export function resolveEndpointPolicy(config: RuntimeConfig): EndpointPolicy {
+  const httpHost = config.httpHost ?? '127.0.0.1';
+  const { apiKey } = config;
+  assertHttpBindingPolicy(httpHost, apiKey);
+  if (apiKey === undefined) {
+    Logger.warn(
+      '[HTTP] No API key set: any local user or process can call this server and approve its own access grants. Set FS_API_KEY, and use --root-boundary to limit grants.',
+    );
+  } else if (!isLoopbackHttpHost(httpHost) && getRootBoundary() === undefined) {
+    Logger.warn(
+      '[HTTP] Listening beyond loopback with no root boundary: any client holding the API key can approve its own access grants and add folders. Set --root-boundary to limit grants.',
+    );
+  }
+  const allowedHosts = resolveAllowedHosts(httpHost, process.env['FS_ALLOWED_HOSTS']);
+  assertHttpHostPolicy(
+    httpHost,
+    allowedHosts,
+    parseTrueEnvFlag(process.env['FS_ALLOW_UNRESTRICTED_HOSTS'], 'FS_ALLOW_UNRESTRICTED_HOSTS'),
+  );
+  // Validated with the other bind policy, before any server state exists.
+  const trustProxy = resolveTrustProxySetting(process.env['FS_TRUST_PROXY']);
+  if (allowedHosts.length === 0) {
+    Logger.warn(
+      '[HTTP] FS_ALLOW_UNRESTRICTED_HOSTS is set: binding globally without Host validation.',
+    );
+  }
+  return {
+    httpHost,
+    apiKey,
+    allowedHosts,
+    allowedOriginHostnames: computeAllowedOriginHostnames(process.env['FS_ALLOWED_ORIGINS']),
+    publicUrl: process.env['FS_PUBLIC_URL'],
+    // Unconditional: the spec's rate-limit MUST is not scoped to authenticated
+    // binds. A keyless bind is loopback-only, so the cap is looser, not absent.
+    rateLimitRpm: parseEnvInt('FS_RATE_LIMIT_RPM', apiKey ? 120 : 6_000, 1, 100_000),
+    trustProxy,
+  };
 }
 
 // ─── Protected-resource discovery (RFC 9728 / RFC 6750) ──────────────────────

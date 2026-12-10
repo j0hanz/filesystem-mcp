@@ -23,6 +23,7 @@ import {
   isOriginAllowed,
   protectedResourceUrl,
   resolveAllowedHosts,
+  resolveEndpointPolicy,
   resolveTrustProxySetting,
   validateBearerAuthorization,
 } from '../src/transport/http-policy.ts';
@@ -1421,5 +1422,72 @@ describe('real-server startup and bearer-challenge refusals', () => {
         await cleanupTestRoot(dir);
       }
     });
+  });
+});
+
+describe('resolveEndpointPolicy', () => {
+  // Every endpoint variable cleared, then `vars` on top.
+  const endpointEnv = <T>(vars: Record<string, string>, fn: () => T) =>
+    withEnv(
+      {
+        FS_ALLOWED_ORIGINS: undefined,
+        FS_PUBLIC_URL: undefined,
+        FS_RATE_LIMIT_RPM: undefined,
+        FS_ALLOWED_HOSTS: undefined,
+        FS_ALLOW_UNRESTRICTED_HOSTS: undefined,
+        FS_TRUST_PROXY: undefined,
+        ...vars,
+      },
+      fn,
+    );
+
+  it('defaults the rate limit to 120 with a key and 6000 without', async () => {
+    await endpointEnv({}, () => {
+      assert.equal(resolveEndpointPolicy({ apiKey: 'k'.repeat(16) }).rateLimitRpm, 120);
+      assert.equal(resolveEndpointPolicy({}).rateLimitRpm, 6000);
+    });
+  });
+
+  it('a loopback bind takes the localhost hostnames and defaults to 127.0.0.1', async () => {
+    await endpointEnv({}, () => {
+      const policy = resolveEndpointPolicy({});
+      assert.equal(policy.httpHost, '127.0.0.1');
+      assert.ok(policy.allowedHosts.includes('localhost'));
+    });
+  });
+
+  it('refuses a wildcard bind without FS_ALLOWED_HOSTS', async () => {
+    await endpointEnv({}, () => {
+      assert.throws(
+        () => resolveEndpointPolicy({ httpHost: '0.0.0.0', apiKey: 'k'.repeat(16) }),
+        /FS_ALLOWED_HOSTS/,
+      );
+    });
+  });
+
+  it('refuses a non-loopback bind without a key before reading FS_TRUST_PROXY', async () => {
+    await endpointEnv({ FS_TRUST_PROXY: '1' }, () => {
+      assert.throws(() => resolveEndpointPolicy({ httpHost: '10.0.0.5' }), /without an API key/);
+    });
+  });
+
+  it('refuses a hop-count FS_TRUST_PROXY', async () => {
+    await endpointEnv({ FS_TRUST_PROXY: '1' }, () => {
+      assert.throws(() => resolveEndpointPolicy({}), /no longer accepts a hop count/);
+    });
+  });
+
+  it('reads FS_ALLOWED_ORIGINS and FS_PUBLIC_URL', async () => {
+    await endpointEnv(
+      { FS_ALLOWED_ORIGINS: 'https://app.example', FS_PUBLIC_URL: 'https://mcp.example/mcp' },
+      () => {
+        const policy = resolveEndpointPolicy({});
+        assert.deepEqual(
+          policy.allowedOriginHostnames,
+          computeAllowedOriginHostnames('https://app.example'),
+        );
+        assert.equal(policy.publicUrl, 'https://mcp.example/mcp');
+      },
+    );
   });
 });
