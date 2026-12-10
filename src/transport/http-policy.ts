@@ -669,7 +669,7 @@ export function createEndpointApp(policy: EndpointPolicy, mcpRoute: McpRoute): E
     app.use(originValidation([...allowedOriginHostnames]));
   } else if (isLoopbackHttpHost(httpHost)) {
     // An all-blank FS_ALLOWED_ORIGINS on a loopback bind keeps the localhost
-    // default (see isOriginAllowed in http-policy.ts).
+    // default (see isOriginAllowed above).
     app.use(localhostOriginValidation());
   }
 
@@ -723,7 +723,7 @@ export function createEndpointApp(policy: EndpointPolicy, mcpRoute: McpRoute): E
   // (getMaxInboundMessageBytes): a create the schema accepts must not be
   // refused here. Mounted after CORS, the rate limiter and auth, so a refused
   // request is answered without its body being read. The SDK's handler and
-  // adapter get the same number below so their internal defaults (4 MiB)
+  // adapter get the same number in http.ts so their internal defaults (4 MiB)
   // cannot disagree with this parser, although both only read a body when no
   // parsedBody is supplied — which this route never does.
   const parseJson = express.json({ limit: `${String(getMaxInboundMessageBytes())}b` });

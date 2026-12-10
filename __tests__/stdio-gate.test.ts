@@ -176,22 +176,34 @@ describe('stdio Listen gate (in-memory transport)', () => {
     }
   });
 
-  it('a cancel naming an unknown request passes through', async () => {
+  it('a cancel for a request the gate does not track reaches the SDK', async () => {
     const harness = await createMemoryStdioServer(tmpDir);
     try {
-      await harness.send({
+      const file = await writeTestFile(tmpDir, 'cancel-target.txt', 'x');
+      const read = (id: string): JSONRPCMessage => ({
         jsonrpc: '2.0',
-        method: 'notifications/cancelled',
-        params: { requestId: 'nope' },
+        id,
+        method: 'tools/call',
+        params: { name: 'read', arguments: { path: file }, _meta: MODERN_META },
       });
-      await harness.send({
-        jsonrpc: '2.0',
-        id: 't1',
-        method: 'tools/list',
-        params: { _meta: MODERN_META },
-      });
-      const reply = await within(nextWithId(harness, 't1'), 2000);
-      assert.ok('result' in reply, JSON.stringify(reply));
+      // Not a listen, so the gate holds no state for it. Delivered, the cancel
+      // makes the SDK drop the answer; swallowed, `slow` would still be answered.
+      await harness.sendMany([
+        read('slow'),
+        { jsonrpc: '2.0', method: 'notifications/cancelled', params: { requestId: 'slow' } },
+        read('after'),
+      ]);
+      await within(
+        (async () => {
+          for (;;) {
+            const message = await harness.nextMessage();
+            if (!('id' in message)) continue;
+            assert.notEqual(message.id, 'slow', 'the cancelled request was answered');
+            if (message.id === 'after') return;
+          }
+        })(),
+        2000,
+      );
     } finally {
       await harness.close();
     }

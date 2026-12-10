@@ -467,8 +467,9 @@ export async function bootHttpTest(
 /**
  * Spawn the real stdio server — `src/index.ts` (Node strips the types) or, with
  * `entry: 'dist'`, the built `dist/index.js` that `npx` runs — and connect a client.
- * stdio has no in-process shortcut — the only honest coverage spawns a real
- * process, mirroring `node src/index.ts <flags> <allowedDir>`.
+ * Use it for what only a real process has: the stdin/stdout pipes, CLI flags,
+ * process exit. `createMemoryStdioServer` covers the Listen gate in-process.
+ * It mirrors `node src/index.ts <flags> <allowedDir>`.
  * `cliFlags` land before the positional root, which is where argv-only
  * behaviour (`--read-only`, `--root-boundary`) gets its end-to-end coverage.
  */

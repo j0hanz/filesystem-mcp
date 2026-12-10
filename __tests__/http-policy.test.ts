@@ -1244,7 +1244,7 @@ describe('CORS reflection agrees with the SDK Origin gate', () => {
 });
 
 // The suites above call the policy functions directly, so deleting a check
-// from startHttpServer / setupExpressApp still passed them. Every test here
+// from resolveEndpointPolicy / createEndpointApp still passed them. Every test here
 // boots (or refuses to boot) the real server, so each deleted refusal fails
 // one of these.
 describe('real-server startup and bearer-challenge refusals', () => {

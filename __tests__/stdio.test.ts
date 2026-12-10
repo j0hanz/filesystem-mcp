@@ -268,6 +268,41 @@ describe('Stdio subscription lease lifecycle', () => {
   });
 });
 
+// The in-memory harness never applies backpressure, so one near-limit result
+// must still cross the real stdout pipe, where the SDK's send waits for drain.
+describe('Stdio near-limit result over real stdout', () => {
+  it('a ~9.5 MiB read result crosses the stdout pipe intact', async () => {
+    const root = await createTestRoot();
+    const harness = await createRawStdioServer(root);
+    try {
+      const file = await writeTestFile(root, 'near-limit.txt', 'x'.repeat(9.5 * MIB));
+      await harness.send({
+        jsonrpc: '2.0',
+        id: 'discover',
+        method: 'server/discover',
+        params: { _meta: MODERN_META },
+      });
+      const discovered = await within(harness.nextMessage(), 5000);
+      assert.ok('result' in discovered, JSON.stringify(discovered));
+
+      await harness.send({
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'tools/call',
+        params: { name: 'read', arguments: { path: file }, _meta: MODERN_META },
+      });
+      const response = await within(harness.nextMessage(), 10_000);
+      assert.ok('result' in response, JSON.stringify(response).slice(0, 200));
+      assert.equal(response.id, 1);
+      const bytes = Buffer.byteLength(JSON.stringify(response));
+      assert.ok(bytes > 9.5 * MIB && bytes < 10 * MIB, `wire response: ${String(bytes)} bytes`);
+    } finally {
+      await harness.close();
+      await cleanupTestRoot(root);
+    }
+  });
+});
+
 describe('H5: a read whose encoded result exceeds the transport buffer errors cleanly', () => {
   let tmpDir: string;
   let harness: Awaited<ReturnType<typeof createStdioClient>>;
