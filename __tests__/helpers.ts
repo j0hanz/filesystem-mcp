@@ -36,6 +36,7 @@ import { createRuntimeState, createServer } from '../src/server.ts';
 import type { FilesystemServerContext } from '../src/server.ts';
 import { ALL_TOOLS } from '../src/tools/index.ts';
 import { startHttpServer } from '../src/transport.ts';
+import { serveStdioConnection } from '../src/transport/stdio.ts';
 
 /** Every registered tool's name - the inventory tests assert `tools/list` against. */
 export const ALL_REGISTERED_TOOL_NAMES: readonly string[] = ALL_TOOLS.map((t) => t.name);
@@ -466,8 +467,9 @@ export async function bootHttpTest(
 /**
  * Spawn the real stdio server — `src/index.ts` (Node strips the types) or, with
  * `entry: 'dist'`, the built `dist/index.js` that `npx` runs — and connect a client.
- * stdio has no in-process shortcut — the only honest coverage spawns a real
- * process, mirroring `node src/index.ts <flags> <allowedDir>`.
+ * Use it for what only a real process has: the stdin/stdout pipes, CLI flags,
+ * process exit. `createMemoryStdioServer` covers the Listen gate in-process.
+ * It mirrors `node src/index.ts <flags> <allowedDir>`.
  * `cliFlags` land before the positional root, which is where argv-only
  * behaviour (`--read-only`, `--root-boundary`) gets its end-to-end coverage.
  */
@@ -553,6 +555,61 @@ export async function createRawStdioServer(
       lines.close();
       child.stdin.end();
       await closed;
+    },
+  };
+}
+
+/**
+ * The stdio connection served in-process over an in-memory transport: the same
+ * Listen gate and wire rules as `createRawStdioServer`, without a child process.
+ */
+export async function createMemoryStdioServer(allowedDir: string) {
+  const [clientSide, serverSide] = InMemoryTransport.createLinkedPair();
+  const handle = serveStdioConnection({ cliAllowedDirs: [allowedDir] }, serverSide);
+  const queued: JSONRPCMessage[] = [];
+  const waiters: ((message: JSONRPCMessage) => void)[] = [];
+  clientSide.onmessage = (message) => {
+    const waiter = waiters.shift();
+    if (waiter) waiter(message);
+    else queued.push(message);
+  };
+  await clientSide.start();
+
+  return {
+    send: (message: JSONRPCMessage) => clientSide.send(message),
+    // Every send starts before any is awaited, so they land in one turn, as one
+    // stdin chunk would.
+    sendMany: async (messages: readonly JSONRPCMessage[]) => {
+      await Promise.all(messages.map((message) => clientSide.send(message)));
+    },
+    nextMessage: async () => {
+      const message = queued.shift();
+      if (message) return message;
+      return new Promise<JSONRPCMessage>((resolve) => {
+        waiters.push(resolve);
+      });
+    },
+    close: async () => {
+      await handle.close();
+      await clientSide.close();
+    },
+  };
+}
+
+/** An SDK client on the in-process stdio connection; see `createMemoryStdioServer`. */
+export async function createMemoryStdioClient(allowedDir: string) {
+  const [clientSide, serverSide] = InMemoryTransport.createLinkedPair();
+  const handle = serveStdioConnection({ cliAllowedDirs: [allowedDir] }, serverSide);
+  const client = new Client(
+    { name: 'stdio-test-harness', version: '1.0.0' },
+    { versionNegotiation: { mode: 'auto' } },
+  );
+  await client.connect(clientSide);
+  return {
+    client,
+    close: async () => {
+      await client.close();
+      await handle.close();
     },
   };
 }

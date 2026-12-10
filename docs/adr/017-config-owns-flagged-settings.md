@@ -31,3 +31,12 @@
 - `getMaxTextFileSize`, `getToolTimeoutMs`, `parseTrueEnvFlag` and `parseEnvInt` are imported from `config.ts`, not `util.ts`; `LoggingLevel` from `config.ts`, not `observability.ts`.
 - Deferred, as its own change with a changelog entry: `FS_ALLOW_CWD_WALK` feeds two decisions (cwd is a root; walk up to the project root). Splitting them is a behaviour change and is not part of this refactor.
 - No wire schema or tool description changes; `__tests__/contract.test.ts` stays unchanged.
+
+## Amendment (2026-12-10): endpoint startup choices are not Settings
+
+`FS_ALLOWED_ORIGINS`, `FS_PUBLIC_URL`, `FS_RATE_LIMIT_RPM`, `FS_ALLOWED_HOSTS`,
+`FS_ALLOW_UNRESTRICTED_HOSTS` and `FS_TRUST_PROXY` have no flag and are settled
+once when the HTTP endpoint starts, so they are not Settings (see `GLOSSARY.md`).
+`resolveEndpointPolicy` in `src/transport/http-policy.ts` reads them, once, with
+the bind checks that depend on them. They do not move into `config.ts`, whose
+reads are lazy by design.

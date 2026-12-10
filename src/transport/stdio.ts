@@ -1,7 +1,7 @@
 // stdio hosting: the pinned-instance factory, legacy roots seeding, and the
 // gated transport that attaches listen-filter watchers before the SDK sees the
 // message.
-import type { McpServerFactory } from '@modelcontextprotocol/server';
+import type { McpServerFactory, Transport } from '@modelcontextprotocol/server';
 import { isJSONRPCNotification, ProtocolErrorCode } from '@modelcontextprotocol/server';
 import {
   serveStdio,
@@ -133,7 +133,49 @@ export async function seedRootsFromClient(
 }
 
 /**
+ * The process's stdio wire. The SDK closes it through `this.close()` on a fatal
+ * read error (a ReadBuffer overflow), so this override also runs on that path,
+ * after `onclose` has run the connection cleanup.
+ */
+class UnrefStdinOnClose extends StdioServerTransport {
+  override async close(): Promise<void> {
+    try {
+      await super.close();
+    } finally {
+      try {
+        // The SDK's transport close pauses stdin only when no other 'data'
+        // listener is left, so a fatal read error (a ReadBuffer overflow) tears
+        // the connection down but leaves the handle referenced and this process
+        // alive with nothing left to serve. Unref rather than pause: a listener
+        // the SDK still owns keeps receiving data, the loop just stops being held
+        // open for it.
+        process.stdin.unref();
+      } catch {
+        /* a file-backed stdin is an `fs.ReadStream`, which has no `unref` */
+      }
+    }
+  }
+}
+
+/**
  * Serve filesystem-mcp over stdio: the 2026-07-28 revision, plus the 2025 era for legacy clients (ADR-002).
+ *
+ * `_config` is unused: an API key has no meaning on stdio. The parameter keeps
+ * the `./transport` export's signature.
+ */
+export function startServer(options: ServerOptions, _config?: RuntimeConfig): StdioServerHandle {
+  // Sized from the same limit the write tools enforce: an overflow is fatal
+  // to the connection (the SDK's ReadBuffer contract), so a schema-valid
+  // create must always fit. See getMaxInboundMessageBytes.
+  const wire = new UnrefStdinOnClose(process.stdin, process.stdout, {
+    maxBufferSize: getMaxInboundMessageBytes(),
+  });
+  return serveStdioConnection(options, wire);
+}
+
+/**
+ * Serve one stdio connection over `wire`: the process's stdio in production,
+ * an in-memory transport in tests.
  *
  * The SDK's `StdioListenRouter` acknowledges `subscriptions/listen` and routes
  * the pinned instance's outbound change notifications onto the matching
@@ -147,11 +189,8 @@ export async function seedRootsFromClient(
  *
  * Watcher groups are tracked by listen request ID and disposed on cancellation,
  * rejection, graceful completion, or connection close.
- *
- * `_config` is unused: an API key has no meaning on stdio. The parameter keeps
- * the `./transport` export's signature.
  */
-export function startServer(options: ServerOptions, _config?: RuntimeConfig): StdioServerHandle {
+export function serveStdioConnection(options: ServerOptions, wire: Transport): StdioServerHandle {
   let closed = false;
   let activeCtx: FilesystemServerContext | undefined;
   // Per-connection roots/list sequence: only the latest answer applies (ADR-018).
@@ -216,12 +255,6 @@ export function startServer(options: ServerOptions, _config?: RuntimeConfig): St
     });
   };
 
-  // Sized from the same limit the write tools enforce: an overflow is fatal
-  // to the connection (the SDK's ReadBuffer contract), so a schema-valid
-  // create must always fit. See getMaxInboundMessageBytes.
-  const wire = new StdioServerTransport(process.stdin, process.stdout, {
-    maxBufferSize: getMaxInboundMessageBytes(),
-  });
   const listens = new Map<string | number, StdioListenState>();
 
   // Deleting the entry is what makes this idempotent: a second call for the
@@ -241,21 +274,10 @@ export function startServer(options: ServerOptions, _config?: RuntimeConfig): St
     for (const id of [...listens.keys()]) releaseListen(id);
     const ctx = activeCtx;
     activeCtx = undefined;
-    // Both disposals are no-throw (ADR-023). The unref below keeps its own
-    // catch: this runs from `wire.onclose`, where a throw is uncaught.
+    // Both disposals are no-throw (ADR-023): this runs from `wire.onclose`,
+    // where a throw is uncaught.
     ctx?.disposeRuntimeState();
     runtime.dispose();
-    try {
-      // The SDK's transport close pauses stdin only when no other 'data'
-      // listener is left, so a fatal read error (a ReadBuffer overflow) tears
-      // the connection down but leaves the handle referenced and this process
-      // alive with nothing left to serve. Unref rather than pause: a listener
-      // the SDK still owns keeps receiving data, the loop just stops being held
-      // open for it.
-      process.stdin.unref();
-    } catch {
-      /* a file-backed stdin is an `fs.ReadStream`, which has no `unref` */
-    }
   };
 
   const send = wire.send.bind(wire);
@@ -291,7 +313,8 @@ export function startServer(options: ServerOptions, _config?: RuntimeConfig): St
     }
   };
 
-  // Wrap the callback `serveStdio` just installed. Listen requests are admitted
+  // Wrap the callback `serveStdio` just installed: this is the Listen gate
+  // (GLOSSARY.md). Listen requests are admitted
   // in order. Cancellation is matched by request ID: a pending request disposes
   // its Watcher group at once (cancelling any acquisition still in flight) and is
   // suppressed, its state kept until preparation exits; an active request

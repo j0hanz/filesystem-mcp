@@ -217,6 +217,15 @@ half)
 One acquired interest in change notices for a resource, independent of every other lease for that resource. Ending a pending lease cancels it and ending a settled lease releases it; either is exactly-once, stops that lease's notices, and leaves other leases untouched, even when a protocol treats repeated subscribes as idempotent. A listen holds its leases as one group: it gets all of them or none, and ending the group, even before it settles, ends every lease in it once.
 _Avoid_: subscription (the protocol operation), watcher (the OS resource)
 
+**Listen gate**:
+What a listen passes before it is acknowledged: the group of Watcher leases it
+names must settle first. A group that fails is refused before the ack, so no
+listen is acknowledged without its watchers. A listen cancelled while it waits
+takes no watchers and gets no answer. A listen naming no resources passes
+straight through. Both transports hold a listen at the gate.
+_Avoid_: listen filter (the protocol's `resourceSubscriptions` field),
+subscription gate
+
 ## Transport
 
 **Message limit**:
