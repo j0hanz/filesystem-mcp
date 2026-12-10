@@ -1,19 +1,27 @@
-import { getOAuthProtectedResourceMetadataUrl } from '@modelcontextprotocol/express';
 import {
+  getOAuthProtectedResourceMetadataUrl,
+  hostHeaderValidation,
+  localhostOriginValidation,
+  originValidation,
+} from '@modelcontextprotocol/express';
+import {
+  isJsonContentType,
   localhostAllowedHostnames,
   localhostAllowedOrigins,
+  ProtocolErrorCode,
   resourceUrlFromServerUrl,
   validateOriginHeader,
 } from '@modelcontextprotocol/server';
 
 import { createHash, timingSafeEqual } from 'node:crypto';
 
-import type { NextFunction, Request, RequestHandler, Response } from 'express';
+import express from 'express';
+import type { Express, NextFunction, Request, RequestHandler, Response } from 'express';
 
 import { getRootBoundary, parseEnvInt, parseTrueEnvFlag } from '../core/config.ts';
-import { ErrorCode, FsError } from '../core/errors.ts';
+import { ErrorCode, formatUnknownErrorMessage, FsError } from '../core/errors.ts';
 import { Logger } from '../core/observability.ts';
-import { MIB, splitCsvList } from '../core/util.ts';
+import { getMaxInboundMessageBytes, MIB, splitCsvList } from '../core/util.ts';
 import type { RuntimeConfig } from './shared.ts';
 import { jsonRpcError } from './shared.ts';
 
@@ -24,7 +32,7 @@ const MAX_BEARER_TOKEN_LENGTH = 4096;
  * "Rate limit exceeded", both of which this module refuses before any handler
  * has parsed a request.
  */
-export const JSONRPC_SERVER_ERROR = -32000;
+const JSONRPC_SERVER_ERROR = -32000;
 
 /**
  * The one way an HTTP refusal goes out — this module's pre-handler rejections
@@ -589,5 +597,174 @@ export function createBodyBudget(
     }
 
     next();
+  };
+}
+
+// ─── Endpoint app ─────────────────────────────────────────────────────────────
+
+/** What `createEndpointApp` mounts last, once every check has passed and the body is JSON. */
+export type McpRoute = (req: Request, res: Response, parsedBody: unknown) => Promise<void>;
+
+/** The endpoint's express app, plus the one piece of state it owns. */
+export interface EndpointApp {
+  readonly app: Express;
+  /** Stops the rate limiter's sweep. Idempotent. */
+  close(): void;
+}
+
+/** Body-parser rejections and anything else that reaches the end of the chain. */
+function errorHandlerMiddleware(
+  err: Error & { status?: number },
+  _req: Request,
+  res: Response,
+  next: NextFunction,
+): void {
+  if (res.headersSent) {
+    next(err);
+    return;
+  }
+  if (err.status === 413) {
+    sendJsonRpcError(
+      res,
+      413,
+      ProtocolErrorCode.InvalidRequest,
+      `Request body too large: the limit is ${String(getMaxInboundMessageBytes())} bytes (3 × FS_MAX_FILE_SIZE + 1 MiB). Split the write into smaller calls.`,
+    );
+    return;
+  }
+  if (err.status === 415) {
+    sendJsonRpcError(
+      res,
+      415,
+      JSONRPC_SERVER_ERROR,
+      'Unsupported Media Type: Content-Type charset must be UTF-8',
+    );
+    return;
+  }
+  if (err.status === 400) {
+    sendJsonRpcError(res, 400, ProtocolErrorCode.ParseError, 'Invalid JSON in request body');
+    return;
+  }
+  Logger.error('[HTTP] Unhandled middleware error:', formatUnknownErrorMessage(err));
+  sendJsonRpcError(res, 500, ProtocolErrorCode.InternalError, 'Internal Server Error');
+}
+
+/**
+ * The endpoint's checks, mounted in order: Host, Origin, CORS, rate limit,
+ * protected-resource metadata, health, bearer auth, body budget, JSON parse,
+ * content type. `mcpRoute` runs only for a request that passed all of them.
+ */
+export function createEndpointApp(policy: EndpointPolicy, mcpRoute: McpRoute): EndpointApp {
+  const { httpHost, apiKey, allowedHosts, allowedOriginHostnames, publicUrl, trustProxy } = policy;
+
+  // Assembled from the SDK's own gates rather than `createMcpExpressApp`,
+  // which mounts `express.json()` for the whole app: that would parse every
+  // body before the rate limiter and bearer auth below can refuse it. Host
+  // and Origin validation still run first and app-wide, mounted by the same
+  // rules `createMcpExpressApp` applies to these inputs.
+  const app = express();
+  // The SDK gates take mutable arrays; the policy stays readonly.
+  if (allowedHosts.length > 0) app.use(hostHeaderValidation([...allowedHosts]));
+  if (allowedOriginHostnames.length > 0) {
+    app.use(originValidation([...allowedOriginHostnames]));
+  } else if (isLoopbackHttpHost(httpHost)) {
+    // An all-blank FS_ALLOWED_ORIGINS on a loopback bind keeps the localhost
+    // default (see isOriginAllowed in http-policy.ts).
+    app.use(localhostOriginValidation());
+  }
+
+  if (trustProxy !== undefined) {
+    app.set('trust proxy', trustProxy);
+  }
+
+  app.use('/mcp', corsMiddleware(allowedOriginHostnames));
+
+  const rateLimiter = createRateLimiter(policy.rateLimitRpm);
+  app.use('/mcp', rateLimiter);
+
+  if (apiKey && allowedHosts.length > 0) {
+    const metadataHandler = (req: Request, res: Response): void => {
+      const resource = protectedResourceUrl(req, true, publicUrl);
+      if (!resource) {
+        // Unreachable for the unrestricted case (the gate above excludes it),
+        // but defend a FS_PUBLIC_URL parse failure with a bodyless
+        // 404 — a generic OAuth client cannot parse a JSON-RPC error envelope.
+        res.status(404).end();
+        return;
+      }
+      res.header('Access-Control-Allow-Origin', '*');
+      res.status(200).json({
+        resource: resource.href,
+        bearer_methods_supported: ['header'],
+        resource_name: 'filesystem-mcp',
+      });
+    };
+    app.get(
+      ['/.well-known/oauth-protected-resource', '/.well-known/oauth-protected-resource/mcp'],
+      metadataHandler,
+    );
+  }
+
+  app.get('/healthz', (_req: Request, res: Response) => {
+    res.status(200).json({
+      status: 'ok',
+      uptime: process.uptime(),
+    });
+  });
+
+  app.use('/mcp', bearerAuthMiddleware(apiKey, allowedHosts.length > 0, publicUrl));
+
+  const bodyBudget = createBodyBudget(
+    Math.max(getMaxInboundMessageBytes(), 128 * MIB),
+    getMaxInboundMessageBytes(),
+  );
+
+  // One bound for both transports, derived from the write tools' own limit
+  // (getMaxInboundMessageBytes): a create the schema accepts must not be
+  // refused here. Mounted after CORS, the rate limiter and auth, so a refused
+  // request is answered without its body being read. The SDK's handler and
+  // adapter get the same number below so their internal defaults (4 MiB)
+  // cannot disagree with this parser, although both only read a body when no
+  // parsedBody is supplied — which this route never does.
+  const parseJson = express.json({ limit: `${String(getMaxInboundMessageBytes())}b` });
+
+  app.post('/mcp', bodyBudget, parseJson, (req: Request, res: Response, next: NextFunction) => {
+    void (async () => {
+      if (!isJsonContentType(req.headers['content-type'])) {
+        sendJsonRpcError(
+          res,
+          415,
+          JSONRPC_SERVER_ERROR,
+          'Unsupported Media Type: Content-Type must be application/json',
+        );
+        return;
+      }
+      const parsedBody = req.body as unknown;
+      if (parsedBody === undefined) {
+        // Undefined tells the Node adapter to read the raw stream without our parser's limit.
+        sendJsonRpcError(res, 400, ProtocolErrorCode.ParseError, 'Invalid JSON in request body');
+        return;
+      }
+      await mcpRoute(req, res, parsedBody);
+    })().catch(next);
+  });
+
+  // Answer non-POST here rather than handing it to `modernNodeHandler`. The
+  // SDK's own 405 has the same body and, since 2.4.0, an `Allow: POST` header,
+  // but it leaves out the OPTIONS this app answers and routes every routine GET
+  // probe through the handler's `onerror` — which this server logs at error level.
+  app.all('/mcp', (_req: Request, res: Response) => {
+    sendJsonRpcError(res, 405, JSONRPC_SERVER_ERROR, 'Method not allowed.', null, {
+      Allow: 'POST, OPTIONS',
+    });
+  });
+
+  app.use(errorHandlerMiddleware);
+
+  return {
+    app,
+    close: () => {
+      rateLimiter.close();
+    },
   };
 }
