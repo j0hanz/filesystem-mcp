@@ -1,5 +1,17 @@
 import assert from 'node:assert/strict';
-import { lstat, mkdir, readdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
+import { statSync } from 'node:fs';
+import {
+  chmod,
+  lstat,
+  mkdir,
+  mkdtemp,
+  readdir,
+  readFile,
+  rename,
+  rm,
+  writeFile,
+} from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import { afterEach, beforeEach, describe, it } from 'node:test';
 
@@ -26,6 +38,38 @@ function exdevOnce(extra: Pick<RawOps, 'rm'> = {}): RawOps {
     ...extra,
   };
 }
+
+const SHM = '/dev/shm';
+/** Linux, a second real device, and a user whom directory modes bind. */
+const hasSecondDevice =
+  process.platform === 'linux' &&
+  process.getuid?.() !== 0 &&
+  statSync(SHM, { throwIfNoEntry: false })?.isDirectory() === true &&
+  statSync(SHM).dev !== statSync(tmpdir()).dev;
+
+describe('rename across two real devices', { skip: !hasSecondDevice }, () => {
+  it('a source that cannot leave its directory never reaches the destination', async () => {
+    const root = await createTestRoot();
+    const other = await mkdtemp(join(SHM, 'fsmcp-test-'));
+    const from = join(root, 'locked');
+    try {
+      await mkdir(from);
+      await writeFile(join(from, 'a.txt'), 'new');
+      await writeFile(join(other, 'b.txt'), 'old');
+      await chmod(from, 0o555);
+      const fs = new GuardedFileSystem(await makeGuard([root, other]));
+      await assert.rejects(fs.rename(join(from, 'a.txt'), join(other, 'b.txt')), {
+        code: 'EACCES',
+      });
+      assert.equal(await readFile(join(other, 'b.txt'), 'utf8'), 'old');
+      assert.deepStrictEqual(await readdir(from), ['a.txt']);
+    } finally {
+      await chmod(from, 0o755);
+      await cleanupTestRoot(root);
+      await cleanupTestRoot(other);
+    }
+  });
+});
 
 describe('rename across devices (EXDEV)', () => {
   let root: string;

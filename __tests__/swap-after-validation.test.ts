@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { renameSync, symlinkSync } from 'node:fs';
+import nodeFs, { renameSync, symlinkSync, writeFileSync } from 'node:fs';
 import fsPromises, {
   mkdir,
   readdir,
@@ -300,6 +300,84 @@ describe('swap after validation', () => {
     });
   }
 
+  for (const [name, swap] of [
+    [
+      'replaced by a link to outside',
+      (from: string) => {
+        renameSync(from, `${from}-real`);
+        symlinkSync(outside, from);
+      },
+    ],
+    [
+      // An open descriptor follows the directory out, where another file takes the name.
+      'moved outside and refilled',
+      (from: string) => {
+        renameSync(from, join(outside, 'gone'));
+        writeFileSync(join(outside, 'gone', 'victim.txt'), 'TOP_SECRET');
+      },
+    ],
+  ] as const) {
+    it(
+      `a source parent ${name} after its anchor brings nothing in`,
+      { skip: process.platform === 'win32' },
+      async () => {
+        const from = join(root, `mid-${name.split(' ')[0]}-from`);
+        const to = join(root, `mid-${name.split(' ')[0]}-to`);
+        await mkdir(from);
+        await mkdir(to);
+        await writeFile(join(from, 'victim.txt'), 'data');
+        let ran = false;
+        swapBeforeChdir(to, () => {
+          ran = true;
+          swap(from);
+        });
+        try {
+          await assert.rejects(() =>
+            renamePinned(join(from, 'victim.txt'), join(to, 'victim.txt')),
+          );
+        } finally {
+          mock.restoreAll();
+          await rm(join(outside, 'gone'), { recursive: true, force: true });
+        }
+        assert.ok(ran, 'the swap never ran');
+        assert.deepEqual(await readdir(to), []);
+        assert.equal(await readFile(join(outside, 'victim.txt'), 'utf8'), 'TOP_SECRET');
+      },
+    );
+  }
+
+  it(
+    'a source parent swapped at the rename itself still moves the validated entry',
+    { skip: process.platform !== 'linux' },
+    async () => {
+      const from = join(root, 'at-from');
+      const to = join(root, 'at-to');
+      await mkdir(from);
+      await mkdir(to);
+      await writeFile(join(from, 'victim.txt'), 'data');
+      const originalRename = nodeFs.renameSync.bind(nodeFs);
+      let ran = false;
+      mock.method(nodeFs, 'renameSync', (source: string, target: string) => {
+        if (!ran) {
+          ran = true;
+          originalRename(from, `${from}-real`);
+          symlinkSync(outside, from);
+        }
+        originalRename(source, target);
+      });
+      syncBuiltinESMExports();
+      try {
+        await renamePinned(join(from, 'victim.txt'), join(to, 'victim.txt'));
+      } finally {
+        mock.restoreAll();
+        syncBuiltinESMExports();
+      }
+      assert.ok(ran, 'the swap never ran');
+      assert.equal(await readFile(join(to, 'victim.txt'), 'utf8'), 'data');
+      assert.equal(await readFile(join(outside, 'victim.txt'), 'utf8'), 'TOP_SECRET');
+    },
+  );
+
   it(
     'a source parent swapped before a failed move is sent back keeps the entry out of outside',
     { skip: process.platform === 'win32' },
@@ -325,10 +403,14 @@ describe('swap after validation', () => {
         originalChdir(target);
       });
       try {
-        await assert.rejects(() => renamePinned(join(from, 'a.txt'), join(to, 'a.txt')));
+        // `respelling` takes the staged route, the only one that sends an entry back.
+        await assert.rejects(() =>
+          renamePinned(join(from, 'a.txt'), join(to, 'a.txt'), { respelling: true }),
+        );
       } finally {
         mock.restoreAll();
       }
+      assert.ok(entries >= 3, 'the swap never ran');
       assert.deepEqual(await readdir(outside), outsideBefore);
       assert.equal(await readFile(join(outside, 'victim.txt'), 'utf8'), 'TOP_SECRET');
     },

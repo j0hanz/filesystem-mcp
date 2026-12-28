@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { linkSync } from 'node:fs';
+import nodeFs, { linkSync } from 'node:fs';
 import fsPromises, {
   lstat,
   mkdir,
@@ -167,6 +167,54 @@ describe('anchored mutations', () => {
     assert.deepEqual(await readdir(join(root, 'to')), ['b.txt']);
   });
 
+  // A crash between two renames strands the entry under a staging name (#324).
+  for (const [name, skip, destDir] of [
+    ['inside one directory', process.platform === 'win32', 'one-from'],
+    ['between directories on Linux', process.platform !== 'linux', 'one-to'],
+  ] as const) {
+    it(`renamePinned takes one rename ${name}`, { skip }, async (t) => {
+      const from = join(root, 'one-from', 'a.txt');
+      const to = join(root, destDir, 'b.txt');
+      await mkdir(dirname(from), { recursive: true });
+      await mkdir(dirname(to), { recursive: true });
+      await writeFile(from, 'data');
+      const renames = t.mock.method(nodeFs, 'renameSync');
+      syncBuiltinESMExports();
+      try {
+        await renamePinned(from, to);
+      } finally {
+        t.mock.restoreAll();
+        syncBuiltinESMExports();
+      }
+      assert.equal(renames.mock.callCount(), 1);
+      assert.equal(await readFile(to, 'utf8'), 'data');
+    });
+  }
+
+  it('a staged move keeps the name of the entry in its staging names', posixOnly, async (t) => {
+    const from = join(root, 'staged-from');
+    const to = join(root, 'staged-to');
+    await mkdir(from);
+    await mkdir(to);
+    const long = 'n'.repeat(255);
+    await writeFile(join(from, 'a.txt'), 'data');
+    await writeFile(join(from, long), 'long');
+    const renames = t.mock.method(nodeFs, 'renameSync');
+    syncBuiltinESMExports();
+    try {
+      // `respelling` takes the staged route between directories on every POSIX host.
+      await renamePinned(join(from, 'a.txt'), join(to, 'b.txt'), { respelling: true });
+      await renamePinned(join(from, long), join(to, long), { respelling: true });
+    } finally {
+      t.mock.restoreAll();
+      syncBuiltinESMExports();
+    }
+    const targets = renames.mock.calls.map((call) => String(call.arguments[1]));
+    assert.match(targets[0] ?? '', /^a\.txt\.[0-9a-f]{16}\.moving$/);
+    assert.match(targets[1] ?? '', /^b\.txt\.[0-9a-f]{16}\.moving$/);
+    assert.deepEqual((await readdir(to)).sort(), ['b.txt', long]);
+  });
+
   it('renamePinned uses custom rawRename when supplied', async () => {
     const calls: [string, string][] = [];
     const customRename = async (oldPath: string, newPath: string): Promise<void> => {
@@ -183,14 +231,18 @@ describe('anchored mutations', () => {
     assert.equal(await readFile(to, 'utf8'), 'raw');
   });
 
-  it('renamePinned puts the source back when the destination directory is missing', async () => {
-    await mkdir(join(root, 'src'));
-    await writeFile(join(root, 'src', 'a.txt'), 'data');
-    await assert.rejects(() =>
-      renamePinned(join(root, 'src', 'a.txt'), join(root, 'nope', 'a.txt')),
-    );
-    assert.deepEqual(await readdir(join(root, 'src')), ['a.txt']);
-  });
+  // `respelling` pins the staged route, whose send-back Linux would otherwise reach only as a fallback.
+  for (const respelling of [false, true]) {
+    it(`renamePinned puts the source back when the destination directory is missing (respelling: ${String(respelling)})`, async () => {
+      const dir = join(root, `src-${String(respelling)}`);
+      await mkdir(dir);
+      await writeFile(join(dir, 'a.txt'), 'data');
+      await assert.rejects(() =>
+        renamePinned(join(dir, 'a.txt'), join(root, 'nope', 'a.txt'), { respelling }),
+      );
+      assert.deepEqual(await readdir(dir), ['a.txt']);
+    });
+  }
 
   it(
     'renamePinned onto a hard link of the same inode is a no-op unless respelling is set',
@@ -208,7 +260,8 @@ describe('anchored mutations', () => {
         await renamePinned(join(hl, 'a.txt'), join(hl, 'a.txt'), {
           respelling: true,
         });
-        assert.equal(chdirSpy.mock.callCount(), 4);
+        // Two per anchor: macOS respells in one rename, elsewhere the entry is staged.
+        assert.equal(chdirSpy.mock.callCount(), process.platform === 'darwin' ? 2 : 4);
       } finally {
         t.mock.restoreAll();
       }
