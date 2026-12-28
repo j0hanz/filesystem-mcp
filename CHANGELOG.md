@@ -12,6 +12,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **delete**, **move**: when two items in a batch name one entry, the first in
   the client's order is the one kept. Before, the item whose plan finished
   first was kept, so the reported path could change from run to run.
+- **move**: on Linux and macOS, a server killed during a rename inside one
+  folder no longer leaves the file under a hidden `.mcp-<hex>.moving` name. On
+  Linux the same holds between folders on one device. Before, a retry answered
+  `NOT_FOUND`. A kill can still leave a temporary name during a move between
+  devices, a move between folders on macOS, a case-only rename on Linux, or a
+  move between folders that is about to fail. The leftover is now named after
+  the file, as in `b.txt.<hex>.moving`, so `list` shows it, unless the name is
+  too long to extend. A custom deny pattern that matches only dotfiles does not
+  cover that name. (#324)
 
 ### Security
 

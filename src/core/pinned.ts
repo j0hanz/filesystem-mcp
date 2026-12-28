@@ -2,12 +2,16 @@ import { randomBytes } from 'node:crypto';
 import {
   type BigIntStats,
   close as closeFd,
+  closeSync,
+  constants,
+  existsSync,
   fchmod as fchmodFd,
   fchown as fchownFd,
   fsync as fsyncFd,
   lstatSync,
   mkdirSync,
   openSync,
+  readlinkSync,
   renameSync,
   rmdirSync,
   type Stats,
@@ -48,6 +52,11 @@ const WRITE_RENAME_RETRY = { maxRetries: 3, retryDelay: 100 } as const;
 
 /** process.chdir throws in a worker; on Windows the working directory is a string and proves nothing. */
 const CAN_PIN = !IS_WINDOWS && isMainThread;
+
+/** Linux with procfs: a descriptor can anchor a rename's source while the cwd anchors its destination. */
+const CAN_ANCHOR_BY_FD = CAN_PIN && process.platform === 'linux' && existsSync('/proc/self/fd');
+// O_PATH, which Node does not export: search permission is enough, as it is for chdir.
+const DIR_ANCHOR = 0o10000000 | constants.O_DIRECTORY;
 
 function stripDataVolume(path: string): string {
   return path.startsWith(`${DARWIN_DATA_VOLUME}/`) ? path.slice(DARWIN_DATA_VOLUME.length) : path;
@@ -158,8 +167,11 @@ export async function mkdirPinned(
   });
 }
 
-function stagingName(): string {
-  return `.mcp-${randomBytes(8).toString('hex')}.moving`;
+/** Keeps the entry's own name while it fits: it says what the entry is if a crash leaves it behind. */
+function stagingName(name: string): string {
+  const suffix = `.${randomBytes(8).toString('hex')}.moving`;
+  // 143 bytes is the eCryptfs name limit, the lowest in common use; most filesystems allow 255.
+  return Buffer.byteLength(name + suffix) <= 143 ? name + suffix : `.mcp${suffix}`;
 }
 
 /**
@@ -174,6 +186,30 @@ function isSecondLink(
   return !respelling && dest?.dev === source.dev && dest.ino === source.ino;
 }
 
+/**
+ * Moves `validOld` to `validNew` in one rename, so no crash can strand it under a staging name.
+ * False when it failed: nothing has moved then, and the staged route decides the outcome. That
+ * route also proves the entry can leave its directory before EXDEV starts a copy.
+ */
+function renameByDescriptor(validOld: string, validNew: string): boolean {
+  const sourceDir = dirname(validOld);
+  let from: number | undefined;
+  try {
+    from = inPinnedDirectory(sourceDir, () => openSync('.', DIR_ANCHOR));
+    const anchor = `/proc/self/fd/${String(from)}`;
+    inPinnedDirectory(dirname(validNew), () => {
+      // The descriptor follows a directory moved after the open.
+      if (readlinkSync(anchor) !== sourceDir) throw swapped(sourceDir);
+      renameSync(`${anchor}/${basename(validOld)}`, basename(validNew));
+    });
+    return true;
+  } catch {
+    return false;
+  } finally {
+    if (from !== undefined) closeSync(from);
+  }
+}
+
 export interface RenamePinnedOptions {
   /** A move onto another spelling of the same entry (case or Unicode form). */
   readonly respelling?: boolean;
@@ -182,10 +218,12 @@ export interface RenamePinnedOptions {
 }
 
 /**
- * Moves `validOld` to `validNew`. On pinnable hosts using the native rename, each step runs
- * anchored to one validated directory via a fresh staging name and inode identity verification; on
- * failure the source goes back to its own name and the error is rethrown with its code (EXDEV
- * reaches the caller's cross-device fallback). Otherwise delegates to `rawRename`.
+ * Moves `validOld` to `validNew`. On pinnable hosts using the native rename, it takes one anchored
+ * rename where it can: inside one directory, or between two through a descriptor on Linux. The rest
+ * is staged: each step runs anchored to one validated directory via a fresh staging name and inode
+ * identity verification, and a crash between steps leaves the entry under that name. On failure the
+ * source goes back to its own name and the error is rethrown with its code (EXDEV reaches the
+ * caller's cross-device fallback). Otherwise delegates to `rawRename`.
  */
 // Port of renameIntoDirectory and returnStaged, upstream src/filesystem/pinned-directory.ts @ e1dc4b18dbb948921da37f3d4224a628730b43b0
 export async function renamePinned(
@@ -201,8 +239,16 @@ export async function renamePinned(
   }
   const sourceDir = dirname(validOld);
   const destDir = dirname(validNew);
-  const first = stagingName();
-  const second = stagingName();
+  // Linux keeps the staged route for a respelling: a folding filesystem may treat it as a no-op.
+  if (sourceDir === destDir && (!respelling || process.platform === 'darwin')) {
+    inPinnedDirectory(sourceDir, () => {
+      renameSync(basename(validOld), basename(validNew));
+    });
+    return;
+  }
+  if (!respelling && CAN_ANCHOR_BY_FD && renameByDescriptor(validOld, validNew)) return;
+  const first = stagingName(basename(validOld));
+  const second = stagingName(basename(validNew));
   const identity = inPinnedDirectory(sourceDir, () => {
     const source = lstatSync(basename(validOld), { bigint: true });
     const dest = lstatSync(validNew, { bigint: true, throwIfNoEntry: false });
