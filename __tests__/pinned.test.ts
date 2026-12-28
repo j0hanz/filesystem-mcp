@@ -196,7 +196,8 @@ describe('anchored mutations', () => {
     const to = join(root, 'staged-to');
     await mkdir(from);
     await mkdir(to);
-    const long = 'n'.repeat(255);
+    // eCryptfs caps a name at 143 bytes; this one fits, but not with the staging suffix.
+    const long = 'n'.repeat(125);
     await writeFile(join(from, 'a.txt'), 'data');
     await writeFile(join(from, long), 'long');
     const renames = t.mock.method(nodeFs, 'renameSync');
@@ -212,6 +213,10 @@ describe('anchored mutations', () => {
     const targets = renames.mock.calls.map((call) => String(call.arguments[1]));
     assert.match(targets[0] ?? '', /^a\.txt\.[0-9a-f]{16}\.moving$/);
     assert.match(targets[1] ?? '', /^b\.txt\.[0-9a-f]{16}\.moving$/);
+    assert.deepEqual(
+      targets.filter((name) => Buffer.byteLength(name) > 143),
+      [],
+    );
     assert.deepEqual((await readdir(to)).sort(), ['b.txt', long]);
   });
 

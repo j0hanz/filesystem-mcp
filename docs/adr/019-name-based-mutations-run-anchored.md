@@ -37,7 +37,7 @@ The anchored move took three renames: to a staging name in the source directory,
 
 When the descriptor rename fails, nothing has moved, and the staged route runs and decides the outcome. That keeps the error codes, and it keeps a check the cross-device copy relies on. Linux reports `EXDEV` before it checks whether the entry can leave its directory, so copying on that error alone would overwrite the destination and then fail to remove the source.
 
-A crash can still strand an entry on the staged route, which every cross-device move passes through. Staging names now start with the entry's own name (`b.txt.<hex>.moving`), so `list` shows the leftover and its name says what it is. A deny pattern that matches only dotfiles, such as `.*`, no longer covers a leftover.
+A crash can still strand an entry on the staged route. Every cross-device move passes through it, and so does a move between directories that is about to fail, because the failed descriptor rename falls back to it. Staging names now start with the entry's own name (`b.txt.<hex>.moving`), so `list` shows the leftover and its name says what it is. A name that would pass 143 bytes, the eCryptfs limit, becomes `.mcp.<hex>.moving` instead. A deny pattern that matches only dotfiles, such as `.*`, no longer covers a leftover.
 
 Rejected:
 

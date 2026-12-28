@@ -170,7 +170,8 @@ export async function mkdirPinned(
 /** Keeps the entry's own name while it fits: it says what the entry is if a crash leaves it behind. */
 function stagingName(name: string): string {
   const suffix = `.${randomBytes(8).toString('hex')}.moving`;
-  return Buffer.byteLength(name + suffix) <= 255 ? name + suffix : `.mcp${suffix}`;
+  // 143 bytes is the eCryptfs name limit, the lowest in common use; most filesystems allow 255.
+  return Buffer.byteLength(name + suffix) <= 143 ? name + suffix : `.mcp${suffix}`;
 }
 
 /**
